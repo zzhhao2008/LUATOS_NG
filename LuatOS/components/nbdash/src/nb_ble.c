@@ -1,0 +1,602 @@
+// Copyright (c) 2026 ESP32-NBDASH contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// BLE 传输层：NimBLE Central / GATT Client，连接 Ninebot 车机的 NUS 服务。
+//
+// 设计要点
+//   · 只做"搬运"，不解析任何协议内容；数据原样回调给 nb_session。
+//   · 两种连接方式：
+//       - 定点：已知广播名 → 扫描时精确匹配；若连地址也存了，直接连不再扫描。
+//       - 自动：广播名为空（首次配对）→ 匹配"像 Ninebot 广播名"的设备。
+//   · 只有在 CCCD 写入成功后才置 READY，避免上层过早发帧。
+
+#include "nb_ble.h"
+
+#include <string.h>
+
+#include "esp_err.h"
+#include "esp_log.h"
+#include "host/ble_hs.h"
+#include "host/util/util.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "services/gap/ble_svc_gap.h"
+
+#include "nb_config.h"
+
+#define TAG "NB_BLE"
+
+/* Nordic UART Service（128 位 UUID，按小端字节序书写） */
+static const ble_uuid128_t NUS_SVC = BLE_UUID128_INIT(
+    0x9E, 0xCA, 0xDC, 0x24, 0x0E, 0xE5, 0xA9, 0xE0,
+    0x93, 0xF3, 0xA3, 0xB5, 0x01, 0x00, 0x40, 0x6E);
+
+static const ble_uuid128_t NUS_WRITE_CHR = BLE_UUID128_INIT(
+    0x9E, 0xCA, 0xDC, 0x24, 0x0E, 0xE5, 0xA9, 0xE0,
+    0x93, 0xF3, 0xA3, 0xB5, 0x02, 0x00, 0x40, 0x6E);
+
+static const ble_uuid128_t NUS_NOTIFY_CHR = BLE_UUID128_INIT(
+    0x9E, 0xCA, 0xDC, 0x24, 0x0E, 0xE5, 0xA9, 0xE0,
+    0x93, 0xF3, 0xA3, 0xB5, 0x03, 0x00, 0x40, 0x6E);
+
+/* CCCD 的 16 位 UUID */
+#define BLE_UUID_CCCD 0x2902
+
+/* 单次通知最大字节数：胎压帧 23B，留足余量 */
+#define NB_NOTIFY_MAX 512
+
+typedef enum {
+    ST_IDLE = 0,
+    ST_SCANNING,
+    ST_CONNECTING,
+    ST_DISCOVERING,
+    ST_READY,
+} ble_state_t;
+
+static struct {
+    nb_ble_cb_t cb;
+    volatile ble_state_t state;
+
+    char     target_name[33];
+    uint8_t  target_mac[6];
+    bool     have_mac;
+    bool     auto_discover;   /* target_name 为空 → 按广播名特征自动挑选 */
+
+    uint8_t  own_addr_type;
+    volatile uint16_t conn_handle;
+
+    uint16_t svc_start;
+    uint16_t svc_end;
+    uint16_t chr_write;
+    uint16_t chr_notify;
+
+    uint16_t mtu;
+    volatile bool synced;
+    volatile bool connected;
+
+    uint8_t  peer_mac[6];
+    volatile bool peer_valid;
+
+    bool     cccd_ok;
+} B;
+
+/* ------------------------------------------------------------------ */
+
+static void start_scan(void);
+static void try_connect(const ble_addr_t *addr);
+static int  gap_event_cb(struct ble_gap_event *event, void *arg);
+static int  chr_disc_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                        const struct ble_gatt_chr *chr, void *arg);
+static int  dsc_disc_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                        uint16_t chr_val_handle, const struct ble_gatt_dsc *dsc,
+                        void *arg);
+
+static void ble_host_task(void *param)
+{
+    (void)param;
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+
+/* ------------------------------------------------------------------ */
+/* 广播名启发式                                                        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Ninebot 车机广播名形如 "N2GZ1234ABCD5678"：14 位大写字母 + 数字，无分隔符。
+ * 这里放宽一点：长度 8~32、只含 A-Z/0-9、至少含一位数字、至多 2 位非字母数字。
+ */
+static bool looks_like_ninebot_name(const char *s, size_t len)
+{
+    size_t i, digits = 0;
+
+    if (len < 8 || len > 32) {
+        return false;
+    }
+    for (i = 0; i < len; i++) {
+        char c = s[i];
+        if (c >= '0' && c <= '9') {
+            digits++;
+        } else if (c >= 'A' && c <= 'Z') {
+            /* ok */
+        } else if (c >= 'a' && c <= 'z') {
+            /* 少数固件用大写，容忍小写 */
+        } else {
+            return false;
+        }
+    }
+    return digits >= 1;
+}
+
+/** 广播里是否带了 NUS 服务 UUID（部分固件会在广播/扫描响应中带上） */
+static bool adv_advertises_nus(const struct ble_hs_adv_fields *f)
+{
+    int i;
+
+    if (!f->uuids128 || f->num_uuids128 == 0) {
+        return false;
+    }
+    for (i = 0; i < f->num_uuids128; i++) {
+        if (ble_uuid_cmp(&f->uuids128[i].u, &NUS_SVC.u) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* 扫描 / 连接                                                         */
+/* ------------------------------------------------------------------ */
+
+static void start_scan(void)
+{
+    struct ble_gap_disc_params params;
+    int rc;
+
+    if (!B.synced) {
+        return;
+    }
+    if (B.state == ST_SCANNING || B.state == ST_CONNECTING) {
+        return;
+    }
+    ble_gap_disc_cancel();
+    memset(&params, 0, sizeof(params));
+    params.itvl = NB_SCAN_ITVL;
+    params.window = NB_SCAN_WINDOW;
+    params.passive = 0;            /* 主动扫描：广播名常在 Scan Response 中 */
+    params.filter_duplicates = 0;
+    params.limited = 0;
+
+    B.state = ST_SCANNING;
+    rc = ble_gap_disc(B.own_addr_type, BLE_HS_FOREVER, &params, gap_event_cb, NULL);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "启动扫描失败 rc=%d", rc);
+        B.state = ST_IDLE;
+        return;
+    }
+    if (B.auto_discover) {
+        ESP_LOGI(TAG, "开始扫描：自动发现模式");
+    } else {
+        ESP_LOGI(TAG, "开始扫描：目标 '%s'", B.target_name);
+    }
+}
+
+static void try_connect(const ble_addr_t *addr)
+{
+    int rc;
+
+    B.state = ST_CONNECTING;
+    memcpy(B.peer_mac, addr->val, 6);
+    B.peer_valid = true;
+    ble_gap_disc_cancel();
+    rc = ble_gap_connect(B.own_addr_type, addr, NB_CONNECT_TIMEOUT_MS, NULL,
+                         gap_event_cb, NULL);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "发起连接失败 rc=%d", rc);
+        B.state = ST_IDLE;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* GATT 发现链：服务 → 特征 → 描述符 → 写 CCCD → READY                  */
+/* ------------------------------------------------------------------ */
+
+static int svc_disc_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                       const struct ble_gatt_svc *svc, void *arg)
+{
+    (void)conn_handle;
+    (void)arg;
+
+    if (error->status == BLE_HS_EDONE) {
+        if (B.svc_start == 0) {
+            ESP_LOGE(TAG, "未发现 NUS 服务（0x6E400001），对方可能不是车机");
+            ble_gap_terminate(B.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+            return 0;
+        }
+        if (ble_gattc_disc_all_chrs(B.conn_handle, B.svc_start, B.svc_end,
+                                    chr_disc_cb, NULL) != 0) {
+            ESP_LOGE(TAG, "特征发现启动失败");
+            ble_gap_terminate(B.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        }
+        return 0;
+    }
+    if (error->status != 0 || !svc) {
+        return 0;
+    }
+    if (ble_uuid_cmp(&svc->uuid.u, &NUS_SVC.u) == 0) {
+        B.svc_start = svc->start_handle;
+        B.svc_end = svc->end_handle;
+        ESP_LOGI(TAG, "发现 NUS 服务 0x%04X-0x%04X", B.svc_start, B.svc_end);
+    }
+    return 0;
+}
+
+static int chr_disc_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                       const struct ble_gatt_chr *chr, void *arg)
+{
+    (void)conn_handle;
+    (void)arg;
+
+    if (error->status == BLE_HS_EDONE) {
+        if (B.chr_write == 0 || B.chr_notify == 0) {
+            ESP_LOGE(TAG, "NUS 特征不完整（write=%u notify=%u）",
+                     B.chr_write, B.chr_notify);
+            ble_gap_terminate(B.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+            return 0;
+        }
+        if (ble_gattc_disc_all_dscs(B.conn_handle, B.chr_notify, B.svc_end,
+                                    dsc_disc_cb, NULL) != 0) {
+            ESP_LOGE(TAG, "描述符发现启动失败");
+            ble_gap_terminate(B.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        }
+        return 0;
+    }
+    if (error->status != 0 || !chr) {
+        return 0;
+    }
+    if (ble_uuid_cmp(&chr->uuid.u, &NUS_WRITE_CHR.u) == 0) {
+        B.chr_write = chr->val_handle;
+    } else if (ble_uuid_cmp(&chr->uuid.u, &NUS_NOTIFY_CHR.u) == 0) {
+        B.chr_notify = chr->val_handle;
+    }
+    return 0;
+}
+
+static void link_ready(void)
+{
+    B.state = ST_READY;
+    B.connected = true;
+    ESP_LOGI(TAG, "链路就绪 MTU=%u 有效载荷=%u", (unsigned)B.mtu,
+             (unsigned)((B.mtu > 23) ? (B.mtu - 3) : 20));
+    if (B.cb.on_connected) {
+        B.cb.on_connected(B.mtu);
+    }
+}
+
+static int dsc_disc_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
+                       uint16_t chr_val_handle, const struct ble_gatt_dsc *dsc,
+                       void *arg)
+{
+    (void)conn_handle;
+    (void)chr_val_handle;
+    (void)arg;
+
+    if (error->status == BLE_HS_EDONE) {
+        if (!B.cccd_ok) {
+            ESP_LOGE(TAG, "未找到 CCCD，无法开启通知");
+            ble_gap_terminate(B.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+            return 0;
+        }
+        link_ready();
+        return 0;
+    }
+    if (error->status != 0 || !dsc) {
+        return 0;
+    }
+    if (dsc->uuid.u.type == BLE_UUID_TYPE_16 &&
+        BLE_UUID16(&dsc->uuid.u)->value == BLE_UUID_CCCD) {
+        uint8_t val[2] = { 0x01, 0x00 };   /* notify 使能 */
+        int rc = ble_gattc_write_flat(B.conn_handle, dsc->handle, val, sizeof(val),
+                                      NULL, NULL);
+        if (rc == 0) {
+            B.cccd_ok = true;
+            ESP_LOGI(TAG, "已开启通知（CCCD handle=%u）", dsc->handle);
+        } else {
+            ESP_LOGE(TAG, "写 CCCD 失败 rc=%d", rc);
+        }
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* 广播处理                                                            */
+/* ------------------------------------------------------------------ */
+
+static void handle_disc(const struct ble_gap_event *event)
+{
+    struct ble_hs_adv_fields fields;
+    char name[33];
+    size_t nlen;
+
+    if (B.state != ST_SCANNING) {
+        return;
+    }
+    if (ble_hs_adv_parse_fields(&fields, event->disc.data,
+                                event->disc.length_data) != 0) {
+        return;
+    }
+    if (!fields.name || fields.name_len == 0 || fields.name_len > 32) {
+        return;
+    }
+    nlen = fields.name_len;
+    memcpy(name, fields.name, nlen);
+    name[nlen] = '\0';
+
+    if (!B.auto_discover) {
+        /* 定点模式：广播名必须完全一致 */
+        if (strcmp(name, B.target_name) != 0) {
+            return;
+        }
+        ESP_LOGI(TAG, "发现目标 '%s' rssi=%d", name, event->disc.rssi);
+    } else {
+        /* 自动模式：优先看广播里是否带 NUS，其次看名字特征 */
+        bool by_nus  = adv_advertises_nus(&fields);
+        bool by_name = looks_like_ninebot_name(name, nlen);
+
+        if (!by_nus && !by_name) {
+            return;
+        }
+        ESP_LOGI(TAG, "发现候选 '%s' rssi=%d (%s)", name, event->disc.rssi,
+                 by_nus ? "广播含 NUS" : "名字匹配");
+        memcpy(B.target_name, name, nlen + 1);
+        if (B.cb.on_found) {
+            B.cb.on_found(B.target_name);
+        }
+    }
+
+    try_connect(&event->disc.addr);
+}
+
+/* ------------------------------------------------------------------ */
+/* GAP 事件                                                            */
+/* ------------------------------------------------------------------ */
+
+static int gap_event_cb(struct ble_gap_event *event, void *arg)
+{
+    (void)arg;
+
+    switch (event->type) {
+    case BLE_GAP_EVENT_DISC:
+        handle_disc(event);
+        return 0;
+
+    case BLE_GAP_EVENT_DISC_COMPLETE:
+        if (B.state == ST_SCANNING) {
+            /* 扫描被意外终止（超时/控制器复位）→ 续扫。
+               先退回 IDLE，否则 start_scan 会因状态仍是 SCANNING 而直接返回 */
+            ESP_LOGW(TAG, "扫描中断 reason=%d，重新开始", event->disc_complete.reason);
+            B.state = ST_IDLE;
+            start_scan();
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_CONNECT:
+        if (event->connect.status != 0) {
+            ESP_LOGW(TAG, "连接失败 status=%d", event->connect.status);
+            B.state = ST_IDLE;
+            return 0;         /* 由上层重连逻辑或 DISC_COMPLETE 续扫 */
+        }
+        B.conn_handle = event->connect.conn_handle;
+        B.state = ST_DISCOVERING;
+        B.svc_start = 0;
+        B.svc_end = 0;
+        B.chr_write = 0;
+        B.chr_notify = 0;
+        B.cccd_ok = false;
+        B.mtu = 23;
+        ESP_LOGI(TAG, "已连接，协商 MTU 并发现 NUS…");
+        ble_att_set_preferred_mtu(247);
+        ble_gattc_exchange_mtu(B.conn_handle, NULL, NULL);
+        if (ble_gattc_disc_all_svcs(B.conn_handle, svc_disc_cb, NULL) != 0) {
+            ESP_LOGE(TAG, "服务发现启动失败");
+            ble_gap_terminate(B.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_DISCONNECT:
+        ESP_LOGW(TAG, "断开 reason=0x%x", event->disconnect.reason);
+        B.connected = false;
+        B.conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        B.state = ST_IDLE;
+        B.cccd_ok = false;
+        B.chr_write = 0;
+        B.chr_notify = 0;
+        if (B.cb.on_disconnected) {
+            B.cb.on_disconnected(event->disconnect.reason);
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_MTU:
+        B.mtu = event->mtu.value;
+        ESP_LOGI(TAG, "MTU = %u（有效载荷 %u）", (unsigned)B.mtu,
+                 (unsigned)((B.mtu > 23) ? (B.mtu - 3) : 20));
+        return 0;
+
+    case BLE_GAP_EVENT_NOTIFY_RX: {
+        uint8_t buf[NB_NOTIFY_MAX];
+        uint16_t len = 0;
+
+        /* 只认通知特征上的数据，其余（如服务变更）忽略 */
+        if (event->notify_rx.attr_handle != B.chr_notify) {
+            return 0;
+        }
+        if (ble_hs_mbuf_to_flat(event->notify_rx.om, buf, sizeof(buf), &len) == 0 &&
+            len > 0 && B.cb.on_data) {
+            B.cb.on_data(buf, len);
+        }
+        return 0;
+    }
+
+    case BLE_GAP_EVENT_ENC_CHANGE:
+        ESP_LOGI(TAG, "加密状态变化 status=%d", event->enc_change.status);
+        return 0;
+
+    default:
+        return 0;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 协议栈生命周期                                                      */
+/* ------------------------------------------------------------------ */
+
+static void on_sync(void)
+{
+    int rc = ble_hs_util_ensure_addr(0);
+
+    if (rc != 0) {
+        ESP_LOGE(TAG, "无可用 BLE 地址 rc=%d", rc);
+        return;
+    }
+    rc = ble_hs_id_infer_auto(0, &B.own_addr_type);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "地址类型推断失败 rc=%d", rc);
+        return;
+    }
+    ble_att_set_preferred_mtu(247);
+    B.synced = true;
+    ESP_LOGI(TAG, "NimBLE 就绪，地址类型=%u", B.own_addr_type);
+}
+
+static void on_reset(int reason)
+{
+    ESP_LOGW(TAG, "NimBLE 复位 reason=%d", reason);
+    B.synced = false;
+    B.connected = false;
+    B.state = ST_IDLE;
+}
+
+void nb_ble_init(const nb_ble_cb_t *cb)
+{
+    memset(&B, 0, sizeof(B));
+    if (cb) {
+        B.cb = *cb;
+    }
+    B.conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    B.mtu = 23;
+    B.state = ST_IDLE;
+    B.auto_discover = true;   /* 未设目标前默认为自动 */
+
+    ESP_ERROR_CHECK(nimble_port_init());
+
+    ble_hs_cfg.sync_cb = on_sync;
+    ble_hs_cfg.reset_cb = on_reset;
+    ble_svc_gap_init();
+    ble_svc_gap_device_name_set("nbdash");
+
+    nimble_port_freertos_init(ble_host_task);
+}
+
+void nb_ble_set_target(const char *name, const uint8_t *mac, bool have_mac)
+{
+    memset(B.target_name, 0, sizeof(B.target_name));
+    if (name && name[0] != '\0') {
+        strncpy(B.target_name, name, sizeof(B.target_name) - 1);
+    }
+    B.auto_discover = (B.target_name[0] == '\0');
+    B.have_mac = have_mac && mac != NULL;
+    if (B.have_mac) {
+        memcpy(B.target_mac, mac, 6);
+    } else {
+        memset(B.target_mac, 0, sizeof(B.target_mac));
+    }
+}
+
+int nb_ble_start(void)
+{
+    if (!B.synced) {
+        return -1;      /* 协议栈还没起来，让上层稍后再试 */
+    }
+    if (B.state != ST_IDLE) {
+        return 0;
+    }
+    if (B.have_mac && !B.auto_discover) {
+        ble_addr_t addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.type = BLE_ADDR_PUBLIC;
+        memcpy(addr.val, B.target_mac, 6);
+        ESP_LOGI(TAG, "使用已保存地址直连");
+        try_connect(&addr);
+        if (B.state == ST_CONNECTING) {
+            return 1;
+        }
+        /* 直连失败退回扫描 */
+    }
+    start_scan();
+    return (B.state == ST_SCANNING) ? 1 : 0;
+}
+
+void nb_ble_stop(void)
+{
+    ble_gap_disc_cancel();
+    if (B.conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+        ble_gap_terminate(B.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+    }
+    B.state = ST_IDLE;
+    B.connected = false;
+}
+
+bool nb_ble_connected(void)
+{
+    return B.connected;
+}
+
+uint16_t nb_ble_mtu(void)
+{
+    return B.mtu;
+}
+
+bool nb_ble_peer_addr(uint8_t out[6])
+{
+    if (!B.peer_valid || !out) {
+        return false;
+    }
+    memcpy(out, B.peer_mac, 6);
+    return true;
+}
+
+const char *nb_ble_target_name(void)
+{
+    return B.target_name;
+}
+
+int nb_ble_write(const uint8_t *data, size_t len)
+{
+    size_t chunk;
+    int rc;
+
+    if (!B.connected || B.chr_write == 0 || !data) {
+        return -1;
+    }
+    chunk = (B.mtu > 23) ? (size_t)(B.mtu - 3) : 20;
+
+    while (len > 0) {
+        size_t n = (len < chunk) ? len : chunk;
+
+        /* 与安卓端一致：用 Write Without Response，降低轮询延迟 */
+        rc = ble_gattc_write_no_rsp_flat(B.conn_handle, B.chr_write, data,
+                                        (uint16_t)n);
+        if (rc != 0) {
+            /* 部分车机只支持 Write Request，退回带响应写 */
+            rc = ble_gattc_write_flat(B.conn_handle, B.chr_write, data,
+                                      (uint16_t)n, NULL, NULL);
+        }
+        if (rc != 0) {
+            ESP_LOGE(TAG, "写入失败 rc=%d", rc);
+            return rc;
+        }
+        data += n;
+        len -= n;
+    }
+    return 0;
+}

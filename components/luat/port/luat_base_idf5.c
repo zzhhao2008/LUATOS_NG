@@ -25,6 +25,7 @@ void lv_split_jpeg_init(void);
 #endif
 
 LUAMOD_API int luaopen_nimble( lua_State *L );
+LUAMOD_API int luaopen_nbdash( lua_State *L );
 
 static const luaL_Reg loadedlibs[] = {
   {"_G", luaopen_base}, // _G
@@ -235,6 +236,11 @@ static const luaL_Reg loadedlibs[] = {
 #ifdef LUAT_USE_NIMBLE
 #if CONFIG_BT_ENABLED
   {"nimble", luaopen_nimble},
+#endif
+#endif
+#ifdef LUAT_USE_NBDASH
+#if CONFIG_BT_ENABLED
+  {"nbdash", luaopen_nbdash},
 #endif
 #endif
 #ifdef LUAT_USE_RSA

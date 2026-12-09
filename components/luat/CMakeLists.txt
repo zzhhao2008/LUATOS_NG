@@ -1,7 +1,7 @@
 
 set(srcs "port")
 if(CONFIG_BT_ENABLED)
-    list(APPEND srcs "ble" "${LUATOS_ROOT}/components/nimble/src")
+    list(APPEND srcs "ble" "${LUATOS_ROOT}/components/nimble/src" "${LUATOS_ROOT}/components/nbdash/src")
 endif()
 
 idf_component_register(SRC_DIRS ${LUATOS_ROOT}/luat/modules
@@ -145,6 +145,7 @@ idf_component_register(SRC_DIRS ${LUATOS_ROOT}/luat/modules
                                 ${LUATOS_ROOT}/components/lora2/sx126x
                                 ${LUATOS_ROOT}/components/network/httpsrv/inc
                                 ${LUATOS_ROOT}/components/nimble/inc
+                                ${LUATOS_ROOT}/components/nbdash/inc
                                 ${LUATOS_ROOT}/components/network/adapter
                                 ${LUATOS_ROOT}/components/network/adapter_lwip2
                                 ${LUATOS_ROOT}/components/network/websocket

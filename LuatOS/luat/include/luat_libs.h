@@ -196,4 +196,7 @@ LUAMOD_API int luaopen_ht1621(lua_State *L);
 // NAPT
 LUAMOD_API int luaopen_napt(lua_State *L);
 
+// 九号车机蓝牙配对与遥测(ESP32 IDF5 移植)
+LUAMOD_API int luaopen_nbdash(lua_State *L);
+
 #endif

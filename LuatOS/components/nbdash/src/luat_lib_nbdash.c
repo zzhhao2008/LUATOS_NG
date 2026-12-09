@@ -1,0 +1,995 @@
+/*
+@module  nbdash
+@summary 九号(Ninebot)车机蓝牙配对与车辆信息读取
+@version 1.0
+@date    2026.12.09
+@tag LUAT_USE_NBDASH
+@usage
+-- 本库封装 ESP32-NBDASH 的 Ninebot BLE 协议(0x5B/0x5C/0x5D 握手 + 加密寄存器读取)
+-- 通过 BLE 连接九号车机的 NUS 服务, 完成配对并周期性读取车速/电量/电压等遥测数据
+-- 依赖 sys_pub 事件框架(可选), 建议使用 nbdash.on(event, func) 注册回调
+-- 注意: 本库自建 NimBLE 主机, 与 nimble 库不能同时使用
+
+-- 首次配对(自动发现车机):
+nbdash.start()                          -- 自动扫描"像 Ninebot"的设备
+nbdash.on("found", function(name)
+    log.info("nbdash", "发现车机", name)
+    -- 把广播名存起来, 它是密钥派生材料, 必须与配对时一致
+end)
+nbdash.on("connected", function(mtu)
+    log.info("nbdash", "已连接 MTU", mtu)
+    nbdash.pair()                       -- 发起配对, 之后按车上的 P 键
+end)
+nbdash.on("pair_done", function(key)
+    -- key 为 32 字节新密钥, 与广播名一起用 fskv 持久化
+    fskv.set("nb_name", nbdash.target())
+    fskv.set("nb_key", key)
+end)
+
+-- 日常使用(已配对):
+nbdash.cred(fskv.get("nb_name"), fskv.get("nb_key"))  -- 设置凭证
+nbdash.start(fskv.get("nb_name"))                     -- 定点连接
+nbdash.on("ready", function()
+    log.info("nbdash", "认证通过, 可以读车了")
+end)
+sys.taskInit(function()
+    while 1 do
+        local info = nbdash.info()
+        if info then
+            log.info("nbdash", json.encode(info))
+        end
+        sys.wait(500)
+    end
+end)
+*/
+
+#include "luat_base.h"
+#include "luat_msgbus.h"
+#include "luat_mem.h"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+
+#include <string.h>
+#include <stdio.h>
+
+#include "nb_ble.h"
+#include "nb_session.h"
+#include "nb_telemetry.h"
+#include "nb_config.h"
+
+#define LUAT_LOG_TAG "nbdash"
+#include "luat_log.h"
+
+/* ---------------- 事件定义 ---------------- */
+
+typedef enum {
+    EV_FOUND = 0,
+    EV_CONNECTED,
+    EV_DISCONNECTED,
+    EV_STATE,
+    EV_READY,
+    EV_FAIL,
+    EV_PAIR_READY,
+    EV_PAIR_DONE,
+    EV_PAIR_FAIL,
+    EV_READ,
+    EV_READ_TIMEOUT,
+    EV_COUNT,
+} nb_ev_t;
+
+static const char *const k_ev_names[EV_COUNT] = {
+    "found", "connected", "disconnected", "state", "ready", "fail",
+    "pair_ready", "pair_done", "pair_fail", "read", "read_timeout",
+};
+
+static const char *const k_pub_names[EV_COUNT] = {
+    "NBDASH_FOUND", "NBDASH_CONNECTED", "NBDASH_DISCONNECTED", "NBDASH_STATE",
+    "NBDASH_READY", "NBDASH_FAIL", "NBDASH_PAIR_READY", "NBDASH_PAIR_DONE",
+    "NBDASH_PAIR_FAIL", "NBDASH_READ", "NBDASH_READ_TIMEOUT",
+};
+
+/* 轮询字段表（按 CONFIG 开关裁剪） */
+static const nb_field_t k_poll_fields[] = {
+    NB_F_SPEED, NB_F_POWER, NB_F_BATTERY, NB_F_VOLTAGE,
+    NB_F_DIS_STATUS, NB_F_RANGE_REMAIN, NB_F_RANGE_EST,
+    NB_F_TRIP_DIST, NB_F_TRIP_TIME, NB_F_TRIP_MAX, NB_F_TRIP_AVG,
+#if CONFIG_NB_ENABLE_TIRE
+    NB_F_TIRE,
+#endif
+#if CONFIG_NB_ENABLE_GEAR
+    NB_F_GEAR,
+#endif
+    NB_F_MAIN_POWER,
+};
+#define NB_POLL_FIELDS (sizeof(k_poll_fields) / sizeof(k_poll_fields[0]))
+
+/* ---------------- 全局状态 ---------------- */
+
+static struct {
+    bool     ble_inited;         /* NimBLE 已初始化 */
+    bool     started;            /* 用户已调用 start, worker 负责自动重连 */
+
+    /* 原始寄存器读请求（nbdash.raw_read） */
+    bool     user_pend;
+    uint8_t  user_board;
+    uint8_t  user_reg;
+
+    /* 轮询游标 */
+    size_t   poll_idx;
+    uint32_t last_poll_ms;
+    uint32_t last_start_ms;
+
+    /* 遥测快照 */
+    nb_telemetry_t tele;
+    SemaphoreHandle_t lock;
+} G;
+
+/* 回调注册表存放在 lua registry 中, 以本地址为 key */
+static int reg_key;
+
+/* ---------------- 时钟 ---------------- */
+
+static uint32_t nb_now_ms(void)
+{
+    return (uint32_t)(((uint64_t)xTaskGetTickCount()) * portTICK_PERIOD_MS);
+}
+
+/* ---------------- 事件派发 ---------------- */
+
+/* msgbus handler 前置声明（实现在 Lua 任务上下文一节） */
+static int nbdash_ev_handler(lua_State *L, void *ptr);
+
+/* 把一个事件投递到 msgbus; data/len 为可选附带数据(拷贝, 由 handler 释放) */
+static void push_ev(nb_ev_t ev, int a1, int a2, const void *data, size_t len)
+{
+    rtos_msg_t msg = {0};
+    msg.arg1 = (int)ev;
+    msg.arg2 = a1;
+    if (data && len) {
+        void *p = luat_heap_malloc(len);
+        if (!p) {
+            LLOGW("事件缓冲分配失败, 丢弃 %s", k_ev_names[ev]);
+            return;
+        }
+        memcpy(p, data, len);
+        msg.ptr = p;
+    }
+    msg.handler = nbdash_ev_handler;
+    luat_msgbus_put(&msg, 0);
+}
+
+/* ---------------- BLE 回调（NimBLE host 任务上下文） ---------------- */
+
+static void ble_on_found(const char *name)
+{
+    /* 自动发现模式: 广播名是 KDF 材料, 自动填入凭证 */
+    nb_credentials_t cred = *nb_session_credentials();
+    if (cred.ble_name[0] == '\0') {
+        strncpy(cred.ble_name, name, sizeof(cred.ble_name) - 1);
+        nb_session_set_credentials(&cred);
+    }
+    push_ev(EV_FOUND, 0, 0, name, strlen(name) + 1);
+}
+
+static void ble_on_connected(uint16_t mtu)
+{
+    nb_session_on_connected(nb_now_ms());
+    push_ev(EV_CONNECTED, (int)mtu, 0, NULL, 0);
+}
+
+static void ble_on_disconnected(int reason)
+{
+    nb_session_on_disconnected();
+    push_ev(EV_DISCONNECTED, reason, 0, NULL, 0);
+}
+
+static void ble_on_data(const uint8_t *data, size_t len)
+{
+    nb_session_on_data(data, len);
+}
+
+/* ---------------- 会话回调 ---------------- */
+
+static int sess_write(const uint8_t *data, size_t len)
+{
+    return nb_ble_write(data, len);
+}
+
+static void sess_on_state(nb_sess_state_t st, const char *msg)
+{
+    push_ev(EV_STATE, (int)st, 0, msg, strlen(msg) + 1);
+}
+
+static void sess_on_fail(const char *reason)
+{
+    push_ev(EV_FAIL, 0, 0, reason, strlen(reason) + 1);
+}
+
+static void sess_on_ready(void)
+{
+    push_ev(EV_READY, 0, 0, NULL, 0);
+}
+
+static void sess_on_read(uint8_t board, uint8_t reg,
+                         const uint8_t *payload, uint8_t len)
+{
+    /* 写入遥测快照（仅匹配已知字段） */
+    for (int f = 0; f < NB_F_COUNT; f++) {
+        const nb_reg_t *r = nb_field_reg((nb_field_t)f);
+        if (r && r->board == board && r->reg == reg) {
+            if (xSemaphoreTake(G.lock, pdMS_TO_TICKS(20)) == pdTRUE) {
+                nb_telemetry_apply(&G.tele, (nb_field_t)f, payload, len, nb_now_ms());
+                xSemaphoreGive(G.lock);
+            }
+            break;
+        }
+    }
+    /* 用户原始读请求的回包 */
+    if (G.user_pend && G.user_board == board && G.user_reg == reg) {
+        G.user_pend = false;
+        uint8_t buf[1 + 1 + NB_MAX_PAYLOAD];
+        buf[0] = board;
+        buf[1] = reg;
+        if (len > NB_MAX_PAYLOAD) {
+            len = NB_MAX_PAYLOAD;
+        }
+        memcpy(buf + 2, payload, len);
+        push_ev(EV_READ, len, 0, buf, (size_t)len + 2);
+    }
+}
+
+static void sess_on_read_timeout(uint8_t board, uint8_t reg)
+{
+    if (G.user_pend && G.user_board == board && G.user_reg == reg) {
+        G.user_pend = false;
+        push_ev(EV_READ_TIMEOUT, (board << 8) | reg, 0, NULL, 0);
+    }
+}
+
+static void sess_on_pair_ready(void)
+{
+    push_ev(EV_PAIR_READY, 0, 0, NULL, 0);
+}
+
+static void sess_on_pair_done(const uint8_t key[32])
+{
+    /* 配对成功: 新密钥存入本地凭证, 由 Lua 层负责持久化 */
+    nb_credentials_t cred = *nb_session_credentials();
+    memcpy(cred.key, key, 32);
+    cred.key_len = 32;
+    nb_session_set_credentials(&cred);
+    push_ev(EV_PAIR_DONE, 0, 0, key, 32);
+}
+
+static void sess_on_pair_fail(const char *reason)
+{
+    push_ev(EV_PAIR_FAIL, 0, 0, reason, strlen(reason) + 1);
+}
+
+static const nb_session_io_t k_sess_io = {
+    .write = sess_write,
+    .now_ms = nb_now_ms,
+    .on_state = sess_on_state,
+    .on_fail = sess_on_fail,
+    .on_ready = sess_on_ready,
+    .on_read = sess_on_read,
+    .on_read_timeout = sess_on_read_timeout,
+    .on_pair_ready = sess_on_pair_ready,
+    .on_pair_done = sess_on_pair_done,
+    .on_pair_fail = sess_on_pair_fail,
+};
+
+static const nb_ble_cb_t k_ble_cb = {
+    .on_found = ble_on_found,
+    .on_connected = ble_on_connected,
+    .on_disconnected = ble_on_disconnected,
+    .on_data = ble_on_data,
+};
+
+/* ---------------- worker 任务: 会话 tick + 字段轮询 + 自动重连 ---------------- */
+
+static void nbdash_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        if (!G.ble_inited || !G.started) {
+            continue;
+        }
+        uint32_t now = nb_now_ms();
+
+        if (!nb_ble_connected()) {
+            /* 自动重连（含配对断链后的重建） */
+            if ((uint32_t)(now - G.last_start_ms) >= 1000) {
+                G.last_start_ms = now;
+                nb_ble_start();
+            }
+            continue;
+        }
+
+        nb_session_tick(now);
+
+        /* 遥测轮询: 就绪后按间隔轮转读取未过期字段 */
+        if (nb_session_state() == NB_SESS_READY && !nb_session_busy() &&
+            (uint32_t)(now - G.last_poll_ms) >= CONFIG_NB_POLL_INTERVAL_MS) {
+            G.last_poll_ms = now;
+            for (size_t i = 0; i < NB_POLL_FIELDS; i++) {
+                G.poll_idx = (G.poll_idx + 1) % NB_POLL_FIELDS;
+                nb_field_t f = k_poll_fields[G.poll_idx];
+                if (nb_telemetry_fresh(&G.tele, f, now)) {
+                    continue;   /* 数据还新鲜, 跳过 */
+                }
+                const nb_reg_t *r = nb_field_reg(f);
+                if (r && nb_session_read(r->board, r->reg, r->len, now) == 0) {
+                    break;      /* 已发出一个请求, 等回包 */
+                }
+            }
+        }
+    }
+}
+
+/* ---------------- msgbus handler（Lua 任务上下文执行） ---------------- */
+
+static int nbdash_ev_handler(lua_State *L, void *ptr)
+{
+    (void)ptr;
+    rtos_msg_t *msg = (rtos_msg_t *)lua_topointer(L, -1);
+    nb_ev_t ev = (nb_ev_t)msg->arg1;
+    if (ev < 0 || ev >= EV_COUNT) {
+        if (msg->ptr) {
+            luat_heap_free(msg->ptr);
+        }
+        return 0;
+    }
+
+    /* 1) 调用 nbdash.on 注册的回调 */
+    lua_pushlightuserdata(L, (void *)&reg_key);
+    lua_gettable(L, LUA_REGISTRYINDEX);
+    if (lua_istable(L, -1)) {
+        lua_pushinteger(L, (int)ev);
+        lua_gettable(L, -2);
+        if (lua_isfunction(L, -1)) {
+            int nargs = 0;
+            switch (ev) {
+            case EV_FOUND:
+                lua_pushstring(L, (const char *)msg->ptr);
+                nargs = 1;
+                break;
+            case EV_CONNECTED:
+            case EV_DISCONNECTED:
+                lua_pushinteger(L, msg->arg2);
+                nargs = 1;
+                break;
+            case EV_STATE:
+                lua_pushinteger(L, msg->arg2);
+                lua_pushstring(L, (const char *)msg->ptr);
+                nargs = 2;
+                break;
+            case EV_READY:
+            case EV_PAIR_READY:
+                nargs = 0;
+                break;
+            case EV_FAIL:
+            case EV_PAIR_FAIL:
+                lua_pushstring(L, (const char *)msg->ptr);
+                nargs = 1;
+                break;
+            case EV_PAIR_DONE:
+                lua_pushlstring(L, (const char *)msg->ptr, 32);
+                nargs = 1;
+                break;
+            case EV_READ: {
+                const uint8_t *p = (const uint8_t *)msg->ptr;
+                lua_pushinteger(L, p[0]);           /* board */
+                lua_pushinteger(L, p[1]);           /* reg */
+                lua_pushlstring(L, (const char *)p + 2, (size_t)msg->arg2);
+                nargs = 3;
+                break;
+            }
+            case EV_READ_TIMEOUT:
+                lua_pushinteger(L, msg->arg2 >> 8); /* board */
+                lua_pushinteger(L, msg->arg2 & 0xFF); /* reg */
+                nargs = 2;
+                break;
+            default:
+                break;
+            }
+            lua_call(L, nargs, 0);
+        } else {
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1); /* 回调表 */
+
+    /* 2) 若存在 sys_pub, 同步广播事件（兼容 sys 框架） */
+    lua_getglobal(L, "sys_pub");
+    if (lua_isfunction(L, -1)) {
+        int nargs = 1;
+        lua_pushstring(L, k_pub_names[ev]);
+        switch (ev) {
+        case EV_FOUND:
+            lua_pushstring(L, (const char *)msg->ptr);
+            nargs = 2;
+            break;
+        case EV_CONNECTED:
+        case EV_DISCONNECTED:
+            lua_pushinteger(L, msg->arg2);
+            nargs = 2;
+            break;
+        case EV_STATE:
+            lua_pushinteger(L, msg->arg2);
+            lua_pushstring(L, (const char *)msg->ptr);
+            nargs = 3;
+            break;
+        case EV_FAIL:
+        case EV_PAIR_FAIL:
+            lua_pushstring(L, (const char *)msg->ptr);
+            nargs = 2;
+            break;
+        case EV_PAIR_DONE:
+            lua_pushlstring(L, (const char *)msg->ptr, 32);
+            nargs = 2;
+            break;
+        case EV_READ: {
+            const uint8_t *p = (const uint8_t *)msg->ptr;
+            lua_pushinteger(L, p[0]);
+            lua_pushinteger(L, p[1]);
+            lua_pushlstring(L, (const char *)p + 2, (size_t)msg->arg2);
+            nargs = 4;
+            break;
+        }
+        case EV_READ_TIMEOUT:
+            lua_pushinteger(L, msg->arg2 >> 8);
+            lua_pushinteger(L, msg->arg2 & 0xFF);
+            nargs = 3;
+            break;
+        default:
+            break;
+        }
+        lua_call(L, nargs, 0);
+    } else {
+        lua_pop(L, 1);
+    }
+
+    if (msg->ptr) {
+        luat_heap_free(msg->ptr);
+    }
+    return 0;
+}
+
+/* ---------------- Lua API ---------------- */
+
+/*
+启动扫描/连接
+@api nbdash.start(name, mac)
+@string 目标广播名, 可选; 传 nil 则自动发现"像 Ninebot"的设备
+@string 车机 MAC 地址(6字节), 可选; 需与广播名一起提供才支持免扫描直连
+@return boolean 是否成功启动(false 时 worker 会自动重试)
+@return integer 启动码: 1 已启动, 0 已在扫描/连接中, -1 协议栈未就绪(稍后重试)
+@usage
+nbdash.start()                          -- 自动发现
+nbdash.start("N2GZ1234ABCD5678")        -- 定点扫描
+nbdash.start("N2GZ1234ABCD5678", mac)   -- 免扫描直连, mac 为 string.char 拼的6字节
+*/
+static int l_nbdash_start(lua_State *L)
+{
+    const char *name = NULL;
+    const uint8_t *mac = NULL;
+    bool have_mac = false;
+    size_t mlen = 0;
+
+    if (!G.ble_inited) {
+        nb_session_init(NULL, &k_sess_io);
+        G.lock = xSemaphoreCreateMutex();
+        nb_ble_init(&k_ble_cb);
+        if (xTaskCreate(nbdash_worker, "nbdash", 4096, NULL, 3, NULL) != pdPASS) {
+            LLOGE("worker 任务创建失败");
+            lua_pushboolean(L, 0);
+            return 1;
+        }
+        G.ble_inited = true;
+        LLOGI("nbdash 初始化完成");
+    }
+
+    if (lua_isstring(L, 1)) {
+        name = lua_tostring(L, 1);
+    }
+    if (lua_isstring(L, 2)) {
+        mac = (const uint8_t *)lua_tolstring(L, 2, &mlen);
+        have_mac = (mlen == 6 && name != NULL && name[0] != '\0');
+        if (mlen != 6) {
+            LLOGW("MAC 必须是 6 字节, 忽略");
+            have_mac = false;
+        }
+    }
+
+    nb_ble_set_target(name, mac, have_mac);
+    G.started = true;
+    G.last_start_ms = nb_now_ms();
+    int rc = nb_ble_start();
+    lua_pushboolean(L, rc >= 0 ? 1 : 0);
+    lua_pushinteger(L, rc);
+    return 2;
+}
+
+/*
+断开并停止连接
+@api nbdash.stop()
+@return nil 无返回值
+*/
+static int l_nbdash_stop(lua_State *L)
+{
+    (void)L;
+    G.started = false;
+    if (G.ble_inited) {
+        nb_ble_stop();
+    }
+    return 0;
+}
+
+/*
+是否已连接车机(链路就绪)
+@api nbdash.connected()
+@return boolean 已连接返回 true
+*/
+static int l_nbdash_connected(lua_State *L)
+{
+    lua_pushboolean(L, (G.ble_inited && nb_ble_connected()) ? 1 : 0);
+    return 1;
+}
+
+/*
+当前会话状态
+@api nbdash.state()
+@return integer 状态码, 见 nbdash.STATE_* 常量
+*/
+static int l_nbdash_state(lua_State *L)
+{
+    lua_pushinteger(L, (int)nb_session_state());
+    return 1;
+}
+
+/*
+当前协商 MTU
+@api nbdash.mtu()
+@return integer MTU 值, 未连接时为 23
+*/
+static int l_nbdash_mtu(lua_State *L)
+{
+    lua_pushinteger(L, (int)(G.ble_inited ? nb_ble_mtu() : 23));
+    return 1;
+}
+
+/*
+对端(车机)BLE MAC 地址
+@api nbdash.peer()
+@return string 6字节MAC, 未曾连接过返回 nil
+*/
+static int l_nbdash_peer(lua_State *L)
+{
+    uint8_t mac[6];
+    if (G.ble_inited && nb_ble_peer_addr(mac)) {
+        lua_pushlstring(L, (const char *)mac, 6);
+        return 1;
+    }
+    return 0;
+}
+
+/*
+当前目标广播名
+@api nbdash.target()
+@return string 广播名, 自动发现模式下为发现到的名字
+*/
+static int l_nbdash_target(lua_State *L)
+{
+    if (G.ble_inited) {
+        const char *name = nb_ble_target_name();
+        if (name && name[0] != '\0') {
+            lua_pushstring(L, name);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+设置/获取车机凭证
+@api nbdash.cred(name, key, sn)
+@string 配对时的广播名, 密钥派生材料, 不可与配对时不一致
+@string 32字节密钥(配对成功时 pair_done 事件返回), 可选
+@string 车辆 SN 原始字节, 可选; 认证时若车机未下发会用到
+@return table 当前凭证 {name=, key=, sn=}, key/sn 为原始字节串
+@usage
+nbdash.cred("N2GZ1234ABCD5678", fskv.get("nb_key"))
+local c = nbdash.cred()
+*/
+static int l_nbdash_cred(lua_State *L)
+{
+    nb_credentials_t cred = *nb_session_credentials();
+
+    if (lua_isstring(L, 1)) {
+        size_t len = 0;
+        const char *name = lua_tolstring(L, 1, &len);
+        memset(cred.ble_name, 0, sizeof(cred.ble_name));
+        if (len >= sizeof(cred.ble_name)) {
+            len = sizeof(cred.ble_name) - 1;
+        }
+        memcpy(cred.ble_name, name, len);
+    }
+    if (lua_isstring(L, 2)) {
+        size_t len = 0;
+        const char *key = lua_tolstring(L, 2, &len);
+        if (len > 32) {
+            len = 32;
+        }
+        memcpy(cred.key, key, len);
+        cred.key_len = (uint8_t)len;
+    }
+    if (lua_isstring(L, 3)) {
+        size_t len = 0;
+        const char *sn = lua_tolstring(L, 3, &len);
+        if (len > 32) {
+            len = 32;
+        }
+        memcpy(cred.sn, sn, len);
+        cred.sn_len = (uint8_t)len;
+    }
+    nb_session_set_credentials(&cred);
+
+    /* 返回当前凭证 */
+    cred = *nb_session_credentials();
+    lua_newtable(L);
+    lua_pushstring(L, cred.ble_name);
+    lua_setfield(L, -2, "name");
+    if (cred.key_len > 0) {
+        lua_pushlstring(L, (const char *)cred.key, cred.key_len);
+        lua_setfield(L, -2, "key");
+    }
+    if (cred.sn_len > 0) {
+        lua_pushlstring(L, (const char *)cred.sn, cred.sn_len);
+        lua_setfield(L, -2, "sn");
+    }
+    return 1;
+}
+
+/*
+发起配对（需已连接）
+@api nbdash.pair()
+@return boolean 是否成功进入配对流程
+@usage
+-- 配对会断开重连并重发握手; 之后按车上的 P 键
+-- 成功后 pair_done 事件返回 32 字节新密钥
+nbdash.pair()
+*/
+static int l_nbdash_pair(lua_State *L)
+{
+    if (!G.ble_inited || !nb_ble_connected()) {
+        LLOGW("配对前需先连接车机");
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    nb_credentials_t cred = *nb_session_credentials();
+    if (cred.ble_name[0] == '\0') {
+        LLOGW("缺少广播名(KDF材料), 先调用 nbdash.cred() 或使用自动发现");
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    nb_session_begin_pairing(nb_now_ms());
+    /* 断链触发重新握手, worker 会自动重连 */
+    nb_ble_stop();
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+/*
+中止配对
+@api nbdash.pair_abort()
+@return nil 无返回值
+*/
+static int l_nbdash_pair_abort(lua_State *L)
+{
+    (void)L;
+    nb_session_abort_pairing();
+    return 0;
+}
+
+/*
+发起一次原始寄存器读取（异步, 结果经 read/read_timeout 事件返回）
+@api nbdash.raw_read(board, reg, len)
+@int 目标板地址, 见 nbdash.BOARD_* 常量
+@int 寄存器地址
+@int 期望读取的字节数
+@return boolean 是否成功发出
+@usage
+nbdash.raw_read(nbdash.BOARD_DIS, 0x26, 2)  -- 读车速原始寄存器
+*/
+static int l_nbdash_raw_read(lua_State *L)
+{
+    int board = luaL_checkinteger(L, 1);
+    int reg = luaL_checkinteger(L, 2);
+    int len = luaL_optinteger(L, 3, 2);
+    if (!G.ble_inited || nb_session_state() != NB_SESS_READY) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    if (G.user_pend) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    int rc = nb_session_read((uint8_t)board, (uint8_t)reg,
+                             (uint8_t)len, nb_now_ms());
+    if (rc == 0) {
+        G.user_pend = true;
+        G.user_board = (uint8_t)board;
+        G.user_reg = (uint8_t)reg;
+        lua_pushboolean(L, 1);
+    } else {
+        lua_pushboolean(L, 0);
+    }
+    return 1;
+}
+
+/* 快照读取辅助 */
+static int push_field_value(lua_State *L, nb_field_t f)
+{
+    nb_telemetry_t t;
+    if (xSemaphoreTake(G.lock, pdMS_TO_TICKS(20)) != pdTRUE) {
+        return 0;
+    }
+    t = G.tele;
+    xSemaphoreGive(G.lock);
+
+    if (!t.valid[f]) {
+        return 0;
+    }
+    switch (f) {
+    case NB_F_SPEED:        lua_pushnumber(L, t.speed_kmh); break;
+    case NB_F_POWER:        lua_pushnumber(L, t.power_w); break;
+    case NB_F_BATTERY:      lua_pushinteger(L, t.battery_pct); break;
+    case NB_F_VOLTAGE:      lua_pushnumber(L, t.voltage_v); break;
+    case NB_F_DIS_STATUS:   lua_pushboolean(L, t.locked ? 1 : 0); break;
+    case NB_F_MAIN_POWER:   lua_pushboolean(L, t.powered_on ? 1 : 0); break;
+    case NB_F_RANGE_REMAIN:
+    case NB_F_RANGE_EST:    lua_pushnumber(L, t.range_km); break;
+    case NB_F_TRIP_DIST:    lua_pushnumber(L, t.trip_km); break;
+    case NB_F_TRIP_TIME:    lua_pushinteger(L, t.trip_sec); break;
+    case NB_F_GEAR:         lua_pushinteger(L, t.gear); break;
+    case NB_F_TIRE: {
+        lua_newtable(L);
+        lua_pushnumber(L, t.tp_front_bar);  lua_setfield(L, -2, "tp_front");
+        lua_pushnumber(L, t.tp_rear_bar);   lua_setfield(L, -2, "tp_rear");
+        lua_pushnumber(L, t.tt_front_c);    lua_setfield(L, -2, "tt_front");
+        lua_pushnumber(L, t.tt_rear_c);     lua_setfield(L, -2, "tt_rear");
+        break;
+    }
+    default:
+        return 0;
+    }
+    return 1;
+}
+
+/*
+读取单个遥测字段
+@api nbdash.get(field)
+@int 字段编号, 见 nbdash.FIELD_* 常量
+@return any 该字段的当前值, 无有效数据时返回 nil
+@usage
+local speed = nbdash.get(nbdash.FIELD_SPEED)
+local tire = nbdash.get(nbdash.FIELD_TIRE)  -- {tp_front=, tp_rear=, tt_front=, tt_rear=}
+*/
+static int l_nbdash_get(lua_State *L)
+{
+    int f = luaL_checkinteger(L, 1);
+    if (!G.ble_inited || f < 0 || f >= NB_F_COUNT) {
+        return 0;
+    }
+    return push_field_value(L, (nb_field_t)f);
+}
+
+/*
+读取全部遥测数据快照
+@api nbdash.info()
+@return table 车辆信息, 只包含已收到过的字段; 各键含义见示例
+@usage
+local info = nbdash.info()
+-- info.speed      车速 km/h
+-- info.power      功率 W (负数=动能回收)
+-- info.battery    电量 %
+-- info.voltage    电压 V
+-- info.locked     是否锁车
+-- info.powered_on 主电源状态
+-- info.range      剩余续航 km
+-- info.trip       单次里程 km
+-- info.trip_time  运行时长 秒
+-- info.gear       档位
+-- info.tp_front / info.tp_rear   前后胎压 bar
+-- info.tt_front / info.tt_rear   前后胎温 ℃
+*/
+static int l_nbdash_info(lua_State *L)
+{
+    nb_telemetry_t t;
+    if (!G.ble_inited) {
+        return 0;
+    }
+    if (xSemaphoreTake(G.lock, pdMS_TO_TICKS(20)) != pdTRUE) {
+        return 0;
+    }
+    t = G.tele;
+    xSemaphoreGive(G.lock);
+
+    lua_newtable(L);
+    if (t.valid[NB_F_SPEED]) {
+        lua_pushnumber(L, t.speed_kmh);      lua_setfield(L, -2, "speed");
+    }
+    if (t.valid[NB_F_POWER]) {
+        lua_pushnumber(L, t.power_w);        lua_setfield(L, -2, "power");
+    }
+    if (t.valid[NB_F_BATTERY]) {
+        lua_pushinteger(L, t.battery_pct);   lua_setfield(L, -2, "battery");
+    }
+    if (t.valid[NB_F_VOLTAGE]) {
+        lua_pushnumber(L, t.voltage_v);      lua_setfield(L, -2, "voltage");
+    }
+    if (t.valid[NB_F_DIS_STATUS]) {
+        lua_pushboolean(L, t.locked ? 1 : 0); lua_setfield(L, -2, "locked");
+    }
+    if (t.valid[NB_F_MAIN_POWER]) {
+        lua_pushboolean(L, t.powered_on ? 1 : 0); lua_setfield(L, -2, "powered_on");
+    }
+    if (t.valid[NB_F_RANGE_REMAIN] || t.valid[NB_F_RANGE_EST]) {
+        lua_pushnumber(L, t.range_km);       lua_setfield(L, -2, "range");
+    }
+    if (t.valid[NB_F_TRIP_DIST]) {
+        lua_pushnumber(L, t.trip_km);        lua_setfield(L, -2, "trip");
+    }
+    if (t.valid[NB_F_TRIP_TIME]) {
+        lua_pushinteger(L, t.trip_sec);      lua_setfield(L, -2, "trip_time");
+    }
+    if (t.valid[NB_F_GEAR]) {
+        lua_pushinteger(L, t.gear);          lua_setfield(L, -2, "gear");
+    }
+    if (t.valid[NB_F_TIRE]) {
+        lua_pushnumber(L, t.tp_front_bar);   lua_setfield(L, -2, "tp_front");
+        lua_pushnumber(L, t.tp_rear_bar);    lua_setfield(L, -2, "tp_rear");
+        lua_pushnumber(L, t.tt_front_c);     lua_setfield(L, -2, "tt_front");
+        lua_pushnumber(L, t.tt_rear_c);      lua_setfield(L, -2, "tt_rear");
+    }
+    return 1;
+}
+
+/*
+注册事件回调
+@api nbdash.on(event, func)
+@string 事件名: found / connected / disconnected / state / ready / fail /
+             pair_ready / pair_done / pair_fail / read / read_timeout
+@function 回调函数
+@return nil 无返回值
+@usage
+nbdash.on("ready", function() ... end)
+-- 各事件参数:
+-- found(name) connected(mtu) disconnected(reason)
+-- state(state_int, msg) ready() fail(reason)
+-- pair_ready() pair_done(key_32B) pair_fail(reason)
+-- read(board, reg, payload) read_timeout(board, reg)
+*/
+static int l_nbdash_on(lua_State *L)
+{
+    const char *ev = luaL_checkstring(L, 1);
+    luaL_checktype(L, 2, LUA_TFUNCTION);
+
+    int idx = -1;
+    for (int i = 0; i < EV_COUNT; i++) {
+        if (!strcmp(ev, k_ev_names[i])) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        luaL_error(L, "未知事件: %s", ev);
+        return 0;
+    }
+
+    lua_pushlightuserdata(L, (void *)&reg_key);
+    lua_gettable(L, LUA_REGISTRYINDEX);
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushlightuserdata(L, (void *)&reg_key);
+        lua_pushvalue(L, -2);
+        lua_settable(L, LUA_REGISTRYINDEX);
+    }
+    /* 栈顶为回调表 */
+    lua_pushinteger(L, idx);
+    lua_pushvalue(L, 2);
+    lua_settable(L, -3);
+    lua_pop(L, 1);
+    return 0;
+}
+
+/* ---------------- 模块注册 ---------------- */
+
+#include "rotable2.h"
+
+static const rotable_Reg_t reg_nbdash[] =
+{
+    { "start",       ROREG_FUNC(l_nbdash_start)},
+    { "stop",        ROREG_FUNC(l_nbdash_stop)},
+    { "connected",   ROREG_FUNC(l_nbdash_connected)},
+    { "state",       ROREG_FUNC(l_nbdash_state)},
+    { "mtu",         ROREG_FUNC(l_nbdash_mtu)},
+    { "peer",        ROREG_FUNC(l_nbdash_peer)},
+    { "target",      ROREG_FUNC(l_nbdash_target)},
+    { "cred",        ROREG_FUNC(l_nbdash_cred)},
+    { "pair",        ROREG_FUNC(l_nbdash_pair)},
+    { "pair_abort",  ROREG_FUNC(l_nbdash_pair_abort)},
+    { "raw_read",    ROREG_FUNC(l_nbdash_raw_read)},
+    { "get",         ROREG_FUNC(l_nbdash_get)},
+    { "info",        ROREG_FUNC(l_nbdash_info)},
+    { "on",          ROREG_FUNC(l_nbdash_on)},
+
+    // 会话状态常量
+    //@const STATE_IDLE number 会话空闲
+    { "STATE_IDLE",            ROREG_INT(NB_SESS_IDLE)},
+    //@const STATE_PRECOMM number 已发送0x5B预通信,等待响应
+    { "STATE_PRECOMM",         ROREG_INT(NB_SESS_PRECOMM)},
+    //@const STATE_AUTH number 已发送0x5D,等待认证结果
+    { "STATE_AUTH",            ROREG_INT(NB_SESS_AUTH)},
+    //@const STATE_READY number 认证通过,可以读取寄存器
+    { "STATE_READY",           ROREG_INT(NB_SESS_READY)},
+    //@const STATE_PAIR_WAIT_READY number 配对中,等待车机就绪
+    { "STATE_PAIR_WAIT_READY", ROREG_INT(NB_SESS_PAIR_WAIT_READY)},
+    //@const STATE_PAIR_WAIT_KEY number 配对中,等待按下P键
+    { "STATE_PAIR_WAIT_KEY",   ROREG_INT(NB_SESS_PAIR_WAIT_KEY)},
+    //@const STATE_PAIR_VERIFY number 配对中,验证新密钥
+    { "STATE_PAIR_VERIFY",     ROREG_INT(NB_SESS_PAIR_VERIFY)},
+
+    // 遥测字段常量
+    //@const FIELD_SPEED number 车速 km/h
+    { "FIELD_SPEED",        ROREG_INT(NB_F_SPEED)},
+    //@const FIELD_POWER number 功率 W, 负数为动能回收
+    { "FIELD_POWER",        ROREG_INT(NB_F_POWER)},
+    //@const FIELD_BATTERY number 电量 %
+    { "FIELD_BATTERY",      ROREG_INT(NB_F_BATTERY)},
+    //@const FIELD_VOLTAGE number 电压 V
+    { "FIELD_VOLTAGE",      ROREG_INT(NB_F_VOLTAGE)},
+    //@const FIELD_DIS_STATUS number 仪表状态(锁车)
+    { "FIELD_DIS_STATUS",   ROREG_INT(NB_F_DIS_STATUS)},
+    //@const FIELD_MAIN_POWER number VCU主电源
+    { "FIELD_MAIN_POWER",   ROREG_INT(NB_F_MAIN_POWER)},
+    //@const FIELD_RANGE_REMAIN number 剩余续航 km
+    { "FIELD_RANGE_REMAIN", ROREG_INT(NB_F_RANGE_REMAIN)},
+    //@const FIELD_RANGE_EST number 预估续航 km
+    { "FIELD_RANGE_EST",    ROREG_INT(NB_F_RANGE_EST)},
+    //@const FIELD_TRIP_DIST number 单次里程 km
+    { "FIELD_TRIP_DIST",    ROREG_INT(NB_F_TRIP_DIST)},
+    //@const FIELD_TRIP_TIME number 运行时长 s
+    { "FIELD_TRIP_TIME",    ROREG_INT(NB_F_TRIP_TIME)},
+    //@const FIELD_TIRE number 胎压胎温
+    { "FIELD_TIRE",         ROREG_INT(NB_F_TIRE)},
+    //@const FIELD_TRIP_MAX number 本次极速
+    { "FIELD_TRIP_MAX",     ROREG_INT(NB_F_TRIP_MAX)},
+    //@const FIELD_TRIP_AVG number 本次均速
+    { "FIELD_TRIP_AVG",     ROREG_INT(NB_F_TRIP_AVG)},
+    //@const FIELD_GEAR number 档位
+    { "FIELD_GEAR",         ROREG_INT(NB_F_GEAR)},
+    //@const FIELD_NOS number 氮气
+    { "FIELD_NOS",          ROREG_INT(NB_F_NOS)},
+
+    // 车辆板地址
+    //@const BOARD_DIS number 仪表板地址 0x01
+    { "BOARD_DIS", ROREG_INT(0x01)},
+    //@const BOARD_BLE number BLE板地址 0x04
+    { "BOARD_BLE", ROREG_INT(0x04)},
+    //@const BOARD_VCU number VCU板地址 0x09
+    { "BOARD_VCU", ROREG_INT(0x09)},
+
+    { NULL, ROREG_INT(0)}
+};
+
+LUAMOD_API int luaopen_nbdash(lua_State *L)
+{
+    rotable2_newlib(L, reg_nbdash);
+    return 1;
+}
