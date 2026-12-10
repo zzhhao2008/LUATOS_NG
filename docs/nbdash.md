@@ -1,166 +1,546 @@
-# nbdash 组件：九号车机蓝牙配对与车辆信息读取
+# nbdash 库 — 九号车机蓝牙配对与车辆信息读取（Lua 应用层文档）
 
-`nbdash` 组件将 [ESP32-NBDASH](D:/Workspace/ESP32-NBDASH) 的 Ninebot 车机 BLE 协议
-（0x5B 预通信 / 0x5C 配对 / 0x5D 认证 + 加密寄存器遥测）封装为 LuatOS Lua 库，
-Lua 用户代码无需了解协议细节即可完成配对和读取车速、电量、胎压等信息。
+`nbdash` 将 ESP32-NBDASH 的 Ninebot 车机 BLE 协议完整封装为 LuatOS Lua 库：
+自动扫描/连接车机的 NUS 服务、完成 0x5B 预通信 → 0x5C 配对 → 0x5D 认证握手，
+并内置 worker 任务周期轮询车速、电量、电压、胎压等遥测寄存器。
+Lua 代码只面对「发起连接 → 收事件 → 读 info」三个动作，无需了解加密协议细节。
 
-## 组件构成
+> **重要约束**
+> 1. 本库自建 NimBLE 主机（Central 模式），**与 `nimble` 库互斥**，同一脚本不要同时使用。
+> 2. 所有事件回调在 Lua 主任务上下文执行，回调里可以安全调用任何 Lua API，但**不要长时间阻塞**（会拖慢其他事件派发）。
+> 3. 事件派发依赖 msgbus；若你的脚本框架提供 `sys.subscribe`，本库事件也会同时通过 `sys_pub("NBDASH_xxx", ...)` 广播一份。
 
-```
-LuatOS/components/nbdash/
-├── inc/                 # 协议层头文件（移植自 ESP32-NBDASH/main）
-│   ├── nb_config.h      # 协议参数（扫描/轮询间隔、超时等）
-│   ├── nb_crypto.h      # SHA-1/AES-128/密钥派生/帧编解码
-│   ├── nb_framer.h      # 5A A5 帧重组器
-│   ├── nb_session.h     # 会话状态机（0x5B/0x5C/0x5D + 寄存器读）
-│   ├── nb_telemetry.h   # 遥测字段映射与解码
-│   └── nb_log.h
-└── src/
-    ├── nb_crypto.c / nb_framer.c / nb_session.c / nb_telemetry.c / nb_ble.c
-    └── luat_lib_nbdash.c   # Lua 绑定：worker 任务 + 轮询 + 事件派发
-```
+---
 
-协议核心代码保留原始 **GPL-3.0-only** 许可头（移植自 NinebotDash）。
+## 目录
 
-## 构建接入点（按 docs/new_component.md 流程）
+1. [前置条件](#1-前置条件)
+2. [核心概念](#2-核心概念)
+3. [快速开始](#3-快速开始)
+4. [API 参考](#4-api-参考)
+5. [事件参考](#5-事件参考)
+6. [会话状态机](#6-会话状态机)
+7. [遥测数据字段参考](#7-遥测数据字段参考)
+8. [凭证管理与持久化](#8-凭证管理与持久化)
+9. [完整应用示例](#9-完整应用示例)
+10. [原始寄存器访问](#10-原始寄存器访问)
+11. [常见问题与排错](#11-常见问题与排错)
+12. [注意事项与限制](#12-注意事项与限制)
+13. [附：组件构成与构建接入](#13-附组件构成与构建接入)
 
-1. 代码：`LuatOS/components/nbdash/`（含 binding）
-2. `components/luat/CMakeLists.txt`：CONFIG_BT_ENABLED 时追加 src 目录与 include 目录
-3. `components/luat/port/luat_base_idf5.c`：注册 `{"nbdash", luaopen_nbdash}`
-4. `LuatOS/luat/include/luat_libs.h`：添加 luaopen_nbdash 声明
-5. `include/luat_conf_bsp.h`：`#define LUAT_USE_NBDASH 1`（默认已启用）
+---
 
-> 注意：组件自建 NimBLE 主机（Central），**与 `nimble` 库互斥**，同一脚本不要同时使用。
+## 1. 前置条件
 
-## API 一览
+- 固件已包含 nbdash 组件（`include/luat_conf_bsp.h` 中 `LUAT_USE_NBDASH` 已定义，
+  且 sdkconfig 开启了 `CONFIG_BT_ENABLED` + `CONFIG_BT_NIMBLE_ENABLED`）。
+  **固件编译请由用户手动执行。**
+- 脚本框架建议带 `sys`（sys.taskInit/sys.wait/sys.subscribe），非必须。
+- 车机为九号（Ninebot）智能电动车，支持 BLE 配对（广播名形如 `N2GZ1234ABCD5678`）。
 
-| 函数 | 说明 |
+## 2. 核心概念
+
+| 概念 | 说明 |
 | --- | --- |
-| `nbdash.start([name], [mac])` | 启动扫描/连接。name 省略 = 自动发现；name+mac = 免扫描直连 |
-| `nbdash.stop()` | 断开并停止 |
-| `nbdash.pair()` | 发起配对（需已连接；之后按车上 P 键） |
-| `nbdash.pair_abort()` | 中止配对 |
-| `nbdash.cred(name, [key], [sn])` | 设置/获取凭证（广播名 + 32B 密钥 + SN） |
-| `nbdash.on(event, func)` | 注册事件回调 |
-| `nbdash.connected()` / `nbdash.state()` / `nbdash.mtu()` | 链路状态查询 |
-| `nbdash.peer()` / `nbdash.target()` | 对端 MAC / 目标广播名 |
-| `nbdash.info()` | 读取全部遥测快照（table） |
-| `nbdash.get(field)` | 读取单个遥测字段 |
-| `nbdash.raw_read(board, reg, len)` | 原始寄存器读（结果经 read 事件返回） |
+| **广播名（ble_name）** | 车机 BLE 广播名，例如 `N2GZ1234ABCD5678`。它是 0x5B 握手密钥派生的材料，**配对后不可更改**，必须持久化保存。 |
+| **32 字节密钥（key）** | 配对时通过 0x5C 命令写入车机的新密钥，`pair_done` 事件返回原始 32 字节串。认证（0x5D）时用它派生会话密钥。 |
+| **SN** | 车辆序列号原始字节，0x5B 握手时车机下发并自动更新，认证时随 0x5D 上送。 |
+| **凭证（cred）** | 广播名 + 密钥 + SN 的合称。日常连接（非配对）必须先 `nbdash.cred(name, key)` 设置。 |
+| **自动发现** | `nbdash.start()` 不带广播名时，组件按「广播含 NUS 服务 UUID 或名字形似 Ninebot」的启发式规则挑选设备。 |
+| **遥测快照** | worker 任务在会话就绪后按 40ms 间隔轮转读取各寄存器，解码后缓存在组件内；`nbdash.info()` / `nbdash.get()` 读的是这份快照。 |
 
-事件（`nbdash.on` 第二参）：
-`found(name)` `connected(mtu)` `disconnected(reason)` `state(st, msg)` `ready()` `fail(reason)`
-`pair_ready()` `pair_done(key)` `pair_fail(reason)` `read(board, reg, payload)` `read_timeout(board, reg)`
+## 3. 快速开始
 
-组件内置 worker 任务：自动重连、会话超时处理、就绪后按 40ms 间隔轮转轮询遥测字段
-（数据在新鲜度窗口内会自动跳过），Lua 层只需调 `nbdash.info()` 取最新快照。
-
-## 示例 1：首次配对
+### 3.1 场景 A：首次配对（车辆未与任何设备配对）
 
 ```lua
-local fskv_ok, err = pcall(function() fskv.init() end)
-
 nbdash.on("found", function(name)
     log.info("nbdash", "发现车机", name)
-    -- 广播名是密钥派生材料，配对后必须原样保存！
 end)
-
 nbdash.on("connected", function(mtu)
-    log.info("nbdash", "已连接 MTU=" .. mtu .. "，发起配对")
-    nbdash.pair()
+    log.info("nbdash", "已连接 MTU=" .. mtu)
+    nbdash.pair()   -- 组件内部有防重入保护, 重复触发是空操作
 end)
-
 nbdash.on("pair_ready", function()
-    log.info("nbdash", "请短按车上的 P 键完成配对")
+    log.info("nbdash", "请在 60 秒内短按车上的 P 键")
 end)
-
 nbdash.on("pair_done", function(key)
-    -- key: 32 字节新密钥（原始字节串）
-    log.info("nbdash", "配对成功，密钥=" .. (key:toHex()))
-    fskv.set("nb_name", nbdash.target())
-    fskv.set("nb_key", key)
-    fskv.set("nb_mac", nbdash.peer())
+    log.info("nbdash", "配对成功")
+    fskv.init()
+    fskv.set("nb_name", nbdash.target())   -- 广播名, 绝不能丢
+    fskv.set("nb_key", key)                -- 32 字节密钥
+    fskv.set("nb_mac", nbdash.peer())      -- 可选, 下次免扫描直连
 end)
-
 nbdash.on("pair_fail", function(reason)
-    log.warn("nbdash", "配对失败", reason)
+    log.warn("nbdash", "配对失败:", reason)
 end)
 
--- 开始自动发现+连接
-nbdash.start()
+nbdash.start()   -- 不带参数 = 自动发现
 ```
 
-## 示例 2：日常读取车辆信息
+流程：扫描 → `found` → 连接 → `connected` → `pair()`（断开重连，重发带配对意图的 0x5B）→ 车机就绪 → `pair_ready` → **按 P 键** → `pair_done`（拿到密钥）。
+
+### 3.2 场景 B：日常读取车辆信息（已完成配对）
 
 ```lua
 local name = fskv.get("nb_name")
 local key  = fskv.get("nb_key")
-if not name or not key then
-    log.warn("nbdash", "尚未配对，先运行示例 1")
-    return
-end
+if not name or not key then error("尚未配对, 先执行场景 A") end
+
+nbdash.cred(name, key)          -- 设置凭证（必须在 start 之前或断连状态下设置）
+nbdash.start(name)              -- 定点扫描; 若存了 MAC: nbdash.start(name, fskv.get("nb_mac"))
 
 nbdash.on("ready", function()
-    log.info("nbdash", "认证通过，开始读取车辆信息")
+    log.info("nbdash", "认证通过, 开始轮询车辆数据")
 end)
-nbdash.on("fail", function(reason)
-    log.warn("nbdash", "会话失败", reason)   -- worker 会自动重连重试
-end)
-
--- 设置凭证（广播名 + 密钥），然后定点连接
-nbdash.cred(name, key)
-nbdash.start(name)   -- 配合 fskv.get("nb_mac") 可传第二参免扫描直连
 
 sys.taskInit(function()
     while 1 do
-        if nbdash.connected() and nbdash.state() == nbdash.STATE_READY then
-            local info = nbdash.info()
-            if info then
-                log.info("nbdash", json.encode(info))
-                -- 示例输出:
-                -- {"speed":12.5,"battery":80,"voltage":58.32,
-                --  "range":45.2,"trip":3.1,"tp_front":2.4,...}
-            end
+        local info = nbdash.info()
+        if info then
+            log.info("nbdash", json.encode(info))
+            -- {"speed":0,"battery":80,"voltage":58.32,"range":45.2,...}
         end
         sys.wait(500)
     end
 end)
 ```
 
-## 示例 3：原始寄存器读取
+认证通过后 worker 自动轮询，Lua 只需定时读 `nbdash.info()`。
+
+## 4. API 参考
+
+### nbdash.start(name, mac)
+
+启动扫描/连接。**首次调用会完成 NimBLE 协议栈初始化并创建 worker 任务。**
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | string, 可选 | 目标广播名。省略或 nil = 自动发现模式 |
+| `mac` | string(6字节), 可选 | 车机 BLE MAC。**必须与广播名同时提供**才支持免扫描直连 |
+
+- 返回：`boolean 是否成功发起`，`integer 启动码`（1=已启动，0=已在扫描/连接中，-1=协议栈未就绪，worker 会自动重试）。
+- 连接由 worker 任务自动维持：掉线后按 **2s→3s→…→12s** 退避自动重连；连续 5 次会话失败会**熔断**停止重连（见 11. FAQ）。
+- 再次调用可重新启动（熔断后恢复也用本函数），并重置熔断计数与退避。
+
+```lua
+nbdash.start()                                   -- 自动发现
+nbdash.start("N2GZ1234ABCD5678")                 -- 定点扫描
+nbdash.start("N2GZ1234ABCD5678", fskv.get("nb_mac"))  -- 免扫描直连
+```
+
+### nbdash.stop()
+
+断开链路并停止 worker 的自动重连。熔断计数、退避间隔、配对标志全部复位。返回 nil。
+
+### nbdash.cred(name, key, sn)
+
+设置/获取车机凭证。**不带参数调用返回当前凭证 table**。
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `name` | string | 配对时的广播名（≤32 字节），密钥派生材料 |
+| `key` | string, 可选 | 32 字节密钥（`pair_done` 返回的原始字节串） |
+| `sn` | string, 可选 | SN 原始字节（一般无需手动设置，握手时车机会下发） |
+
+- 返回：`table {name=..., key=..., sn=...}`（key/sn 为原始字节串，可能含 \0）。
+- 建议在 `start()` 之前设置；运行中修改会在下一次握手生效。
+- 凭证只保存在内存中，**持久化由 Lua 层负责**（推荐 fskv）。
+
+### nbdash.pair() / nbdash.pair_abort()
+
+- `pair()`：发起配对。**要求当前已连接**。内部流程：置配对标志 → 主动断链 → worker 重连后重发带配对意图的 0x5B → 0x5C 流程。
+  - 配对进行中重复调用是**空操作并返回 false**（防重入，避免断链循环）。
+  - 返回 `boolean`。
+- `pair_abort()`：中止配对流程（不影响当前链路，若已 READY 可继续读数据）。
+
+> ⚠️ `connected` 事件**每次重连都会触发**。在 `on("connected")` 中调用 `pair()` 是安全的（组件有防重入），
+> 但建议只在「确需配对」时调用，例如首次使用、或本地没有保存密钥时。
+
+### nbdash.info()
+
+读取全部遥测数据快照。返回 `table`，只包含**已成功收到过**的字段；组件从未启动或尚未收到任何数据时返回 nil。
+
+| 键 | 类型 | 说明 |
+| --- | --- | --- |
+| `speed` | number | 车速 km/h |
+| `power` | number | 功率 W，负数 = 动能回收 |
+| `battery` | integer | 电量 % |
+| `voltage` | number | 电压 V |
+| `locked` | boolean | 是否锁车（仪表状态 bit1） |
+| `powered_on` | boolean | VCU 主电源是否开启 |
+| `range` | number | 剩余续航 km（优先用寄存器 0x25，其次 0xAF 预估值） |
+| `trip` | number | 单次里程 km |
+| `trip_time` | integer | 运行时长 s |
+| `gear` | integer | 档位 |
+| `tp_front` / `tp_rear` | number | 前/后胎压 bar |
+| `tt_front` / `tt_rear` | number | 前/后胎温 ℃ |
+
+快照带互斥锁保护，可在任意 Lua 上下文安全读取。
+
+### nbdash.get(field)
+
+读取单个遥测字段。`field` 用 `nbdash.FIELD_*` 常量（见第 7 节）。
+返回该字段的值（类型见 `info()` 表），无有效数据时返回 nil。
+
+```lua
+local speed = nbdash.get(nbdash.FIELD_SPEED)
+local tire  = nbdash.get(nbdash.FIELD_TIRE)
+-- tire = {tp_front=2.4, tp_rear=2.3, tt_front=18, tt_rear=17}
+```
+
+### nbdash.on(event, func)
+
+注册事件回调（见第 5 节）。同一事件重复注册会覆盖旧回调。
+同时若全局存在 `sys_pub`，事件还会以 `sys_pub("NBDASH_XXX", ...)` 形式广播（兼容 sys.subscribe）。
+
+### 状态查询类
+
+| 函数 | 返回 | 说明 |
+| --- | --- | --- |
+| `nbdash.connected()` | boolean | BLE 链路是否就绪（CCCD 已订阅） |
+| `nbdash.state()` | integer | 会话状态码，见第 6 节 `STATE_*` |
+| `nbdash.mtu()` | integer | 当前协商 MTU（未连接为 23） |
+| `nbdash.peer()` | string 或 nil | 车机 BLE MAC（6 字节原始串），从未连上过返回 nil |
+| `nbdash.target()` | string 或 nil | 当前目标广播名；自动发现模式下为发现到的名字 |
+
+### nbdash.raw_read(board, reg, len)
+
+发起一次原始寄存器读取（异步）。结果经 `read` / `read_timeout` 事件返回。
+要求会话已 READY；同一时刻只允许一个未完成的 raw_read（轮询占用的请求不算）。
+返回 `boolean 是否成功发出`。详见第 10 节。
+
+## 5. 事件参考
+
+所有事件用 `nbdash.on(事件名, 回调)` 注册。下表给出触发时机、参数与注意点：
+
+| 事件 | 参数 | 触发时机 | 注意 |
+| --- | --- | --- | --- |
+| `found` | `name` | 自动发现模式发现候选车机 | 广播名即 KDF 材料，首次配对请在此保存/展示；定点模式**不触发**本事件 |
+| `connected` | `mtu` | 链路就绪（服务发现 + CCCD 订阅完成），**每次重连都会触发** | 在此调用 `pair()` 是安全的（有防重入）；日常读取场景不要在此做重活 |
+| `disconnected` | `reason` | 链路断开 | worker 会自动重连（带退避）；reason 为 BLE 断开码（0x08=连接超时，0x13=远端主动断开，0x16=本端终止 等） |
+| `state` | `state, msg` | 会话状态变化 | state 见 `STATE_*` 常量；msg 为可读描述。会话层日志量较大，建议仅调试时注册 |
+| `ready` | 无 | 0x5D 认证通过，进入只读会话 | 此后轮询自动开始；也可在此发起 `raw_read` |
+| `fail` | `reason` | 会话失败（握手超时、校验失败、车辆未配对等） | 组件会自动重连重试；**连续 5 次 fail 会熔断**停止自动重连，需重新 `start()` |
+| `pair_ready` | 无 | 配对：车机已就绪 | 提示用户**在 60 秒内短按 P 键** |
+| `pair_done` | `key` | 配对成功 | key 为 32 字节新密钥，**必须持久化**（fskv）；此后组件已自动更新内存凭证 |
+| `pair_fail` | `reason` | 配对失败 | 常见：`车辆已配对，无需重新配对`、`等待 P 键超时`、`校验失败`（勿提前按 P） |
+| `read` | `board, reg, payload` | `raw_read` 的回包 | payload 为原始字节串；轮询数据不触发本事件（进入快照） |
+| `read_timeout` | `board, reg` | `raw_read` 超时（450ms 无回包） | — |
+
+事件同时以 `sys_pub` 广播，事件名映射：`found→NBDASH_FOUND`、`connected→NBDASH_CONNECTED`、
+`disconnected→NBDASH_DISCONNECTED`、`state→NBDASH_STATE`、`ready→NBDASH_READY`、`fail→NBDASH_FAIL`、
+`pair_ready→NBDASH_PAIR_READY`、`pair_done→NBDASH_PAIR_DONE`、`pair_fail→NBDASH_PAIR_FAIL`、
+`read→NBDASH_READ`、`read_timeout→NBDASH_READ_TIMEOUT`。
+
+## 6. 会话状态机
+
+```
+                 nbdash.start() / 自动重连
+                          │  BLE 连接就绪
+                          ▼
+   ┌─────────────── STATE_PRECOMM ────────────────┐
+   │  发送 0x5B 预通信(密钥由广播名派生)              │
+   └──────┬──────────────────────────┬─────────────┘
+          │ 0x5B 回包 idx!=0          │ 0x5B 回包 idx==0 且配对模式
+          ▼ (已配对车辆)              ▼ (未配对车辆/配对流程)
+   ┌─────────────── STATE_AUTH ────────   STATE_PAIR_WAIT_READY
+   │ 发送 0x5D(SN), 等认证结果            │ 发送 0x5C(新密钥), 每秒重发
+   │                                     ▼ 车机就绪(0x5C idx=0)
+   │                              STATE_PAIR_WAIT_KEY
+   │                              │ 等待按 P 键(60s)
+   │                              ▼ 收到 P 键确认(0x5C idx=1)
+   │                              STATE_PAIR_VERIFY
+   │                              │ 用新密钥发 0x5D 验证
+   │                              ▼ 验证通过
+   │                              ┌────────────┐
+   └──────► STATE_READY ◄────────┘  pair_done 事件
+            │ 每40ms轮转读取遥测寄存器(数据新鲜则跳过)
+            ▼ 读取结果写入快照 → nbdash.info()
+```
+
+状态常量：
+
+| 常量 | 值 | 含义 |
+| --- | --- | --- |
+| `STATE_IDLE` | 0 | 空闲/未连接 |
+| `STATE_PRECOMM` | 1 | 已发 0x5B，等待响应（超时 2.5s） |
+| `STATE_AUTH` | 2 | 已发 0x5D，等待认证结果（超时 2.5s） |
+| `STATE_READY` | 3 | 认证通过，可读寄存器 |
+| `STATE_PAIR_WAIT_READY` | 4 | 配对：已发 0x5C，等待车机就绪（重发周期 1s，总超时 15s） |
+| `STATE_PAIR_WAIT_KEY` | 5 | 配对：等待按 P 键（重发周期 2s，总超时 60s） |
+| `STATE_PAIR_VERIFY` | 6 | 配对：新密钥验证中（超时 3s） |
+
+超时/校验失败 → `fail` 或 `pair_fail` 事件 → 状态回到 IDLE，等待重连重试。
+
+## 7. 遥测数据字段参考
+
+`FIELD_*` 常量、对应板地址与寄存器（轮询顺序即下表顺序，组件自动跳过仍新鲜的字段）：
+
+| 常量 | 板 | 寄存器 | 解码 | 新鲜度窗口 |
+| --- | --- | --- | --- | --- |
+| `FIELD_SPEED` | DIS(0x01) | 0x26 | le16 × 0.1 → km/h | 6s |
+| `FIELD_POWER` | DIS | 0xBD | le16 有符号 → W | 3s |
+| `FIELD_BATTERY` | DIS | 0xB5 | 字节0 → % | 15s |
+| `FIELD_VOLTAGE` | DIS | 0x33 | le16 × 0.01 → V | 15s |
+| `FIELD_DIS_STATUS` | DIS | 0xB2 | bit1 → locked | 15s |
+| `FIELD_RANGE_REMAIN` | DIS | 0x25 | le16 × 0.1 → km | 15s |
+| `FIELD_RANGE_EST` | DIS | 0xAF | 预估续航（仅当 0x25 无数据时使用） | 15s |
+| `FIELD_TRIP_DIST` | DIS | 0xB9 | le16 × 0.1 → km | 15s |
+| `FIELD_TRIP_TIME` | DIS | 0xBA | le16 → s | 15s |
+| `FIELD_TRIP_MAX` | DIS | 0x24 | 本次极速（仅校验有效性） | 15s |
+| `FIELD_TRIP_AVG` | DIS | 0x27 | 本次均速（仅校验有效性） | 15s |
+| `FIELD_TIRE` | BLE(0x04) | 0x8A | 胎压 bar / 胎温 ℃（前后轮） | 75s |
+| `FIELD_GEAR` | DIS | 0x09 | 字节0 → 档位 | 15s |
+| `FIELD_MAIN_POWER` | VCU(0x09) | 0x03 | le16 != 0 → powered_on | 15s |
+| `FIELD_NOS` | DIS | 0x5E | 氮气（默认不在轮询表，需编译开关） | 6s |
+
+板地址常量：`BOARD_DIS = 0x01`（仪表）、`BOARD_BLE = 0x04`（BLE 板，胎压在它名下）、`BOARD_VCU = 0x09`。
+
+解码前组件做合理性校验（如电压 25~115V、电量 ≤100%），异常数据直接丢弃不进快照。
+
+## 8. 凭证管理与持久化
+
+**凭证是配对的全部记忆，丢失只能重新配对。** 推荐用 fskv 持久化三件套：
+
+```lua
+-- 配对成功时保存
+fskv.set("nb_name", nbdash.target())  -- 广播名
+fskv.set("nb_key",  key)              -- pair_done 的 32 字节密钥
+fskv.set("nb_mac",  nbdash.peer())    -- 可选
+
+-- 下次启动读取
+local name = fskv.get("nb_name")
+local key  = fskv.get("nb_key")
+local mac  = fskv.get("nb_mac")
+```
+
+要点：
+
+1. **广播名绝不能手改**。配对后车机广播名不变；若改动会导致 0x5B 校验失败
+   （事件 `fail`，reason 含「广播名不匹配」）。
+2. **key 是原始 32 字节串**（含不可见字符），直接 `fskv.set`/`get` 整串存取，
+   不要 `toHex()` 后截断再存。
+3. SN 由握手自动维护，一般无需保存；如需离线复现可存 `nbdash.cred().sn`。
+4. 更换手机/重装后重新配对：车机会分配**新密钥**，`pair_done` 返回后覆盖旧 key 即可。
+   若车机已被其它设备配对，`pair_fail("车辆已配对，无需重新配对")`——需要先在原设备解绑或车机复位。
+
+## 9. 完整应用示例
+
+以下是一个可直接使用的完整脚本（也可取 `demo/nbdash_demo.lua`），覆盖
+「首次配对 → 持久化 → 日常连接 → 自动恢复 → 定时上报」全流程：
+
+```lua
+-- nbdash 应用完整示例
+local NB_NAME_KEY = "nb_name"
+local NB_KEY_KEY  = "nb_key"
+local NB_MAC_KEY  = "nb_mac"
+
+fskv.init()
+
+----------------------------------------------------------
+-- 1. 事件注册
+----------------------------------------------------------
+nbdash.on("found", function(name)
+    log.info("nbdash", "发现车机:", name)
+end)
+
+nbdash.on("connected", function(mtu)
+    log.info("nbdash", "链路就绪 MTU=" .. mtu)
+    -- 仅当本地没有密钥时才发起配对; 已配对设备不要在这里配对
+    if not fskv.get(NB_KEY_KEY) then
+        nbdash.pair()
+    end
+end)
+
+nbdash.on("disconnected", function(reason)
+    log.warn("nbdash", "链路断开 reason=" .. string.format("0x%02X", reason),
+             "将自动重连")
+end)
+
+nbdash.on("ready", function()
+    log.info("nbdash", "认证通过, 开始读取车辆信息")
+end)
+
+nbdash.on("fail", function(reason)
+    log.warn("nbdash", "会话失败:", reason)
+    -- 连续 5 次失败组件会熔断停止重连; 可在此决定是否重启:
+    -- if not nbdash.connected() then nbdash.start(fskv.get(NB_NAME_KEY)) end
+end)
+
+nbdash.on("pair_ready", function()
+    log.info("nbdash", ">>> 请在 60 秒内短按车上的 P 键 <<<")
+end)
+
+nbdash.on("pair_done", function(key)
+    log.info("nbdash", "配对成功, 保存凭证")
+    fskv.set(NB_NAME_KEY, nbdash.target())
+    fskv.set(NB_KEY_KEY, key)
+    fskv.set(NB_MAC_KEY, nbdash.peer())
+end)
+
+nbdash.on("pair_fail", function(reason)
+    log.error("nbdash", "配对失败:", reason)
+end)
+
+----------------------------------------------------------
+-- 2. 启动: 有凭证走日常连接, 没有则自动发现+配对
+----------------------------------------------------------
+local name = fskv.get(NB_NAME_KEY)
+local key  = fskv.get(NB_KEY_KEY)
+local mac  = fskv.get(NB_MAC_KEY)
+
+if name and key then
+    nbdash.cred(name, key)
+    nbdash.start(name, mac)          -- mac 可能为 nil, 兼容
+    log.info("nbdash", "日常模式: 定点连接", name)
+else
+    nbdash.start()
+    log.info("nbdash", "首次使用: 自动发现并配对")
+end
+
+----------------------------------------------------------
+-- 3. 周期上报车辆信息
+----------------------------------------------------------
+sys.taskInit(function()
+    while 1 do
+        if nbdash.connected() and nbdash.state() == nbdash.STATE_READY then
+            local info = nbdash.info()
+            if info then
+                log.info("车辆",
+                    ("车速 %.1fkm/h 电量 %d%% 电压 %.2fV 续航 %.1fkm 里程 %.1fkm %s"):
+                    format(info.speed or 0, info.battery or -1,
+                           info.voltage or 0, info.range or 0,
+                           info.trip or 0,
+                           info.locked and "[已锁车]" or "[解锁]"))
+            end
+        end
+        sys.wait(1000)
+    end
+end)
+```
+
+## 10. 原始寄存器访问
+
+协议层的通用寄存器读命令（0x01）已暴露为 `nbdash.raw_read(board, reg, len)`，
+适合访问上表之外的寄存器（自行查阅 Ninebot 协议资料确认地址与含义）：
 
 ```lua
 nbdash.on("read", function(board, reg, payload)
-    log.info("nbdash", string.format("board=%02X reg=%02X", board, reg),
-             payload and payload:toHex() or "")
+    log.info("nbdash", string.format("board=%02X reg=%02X len=%d",
+             board, reg, #payload), payload:toHex())
 end)
-nbdash.raw_read(nbdash.BOARD_DIS, 0x26, 2)   -- 车速原始寄存器
+nbdash.on("read_timeout", function(board, reg)
+    log.warn("nbdash", string.format("读超时 board=%02X reg=%02X", board, reg))
+end)
+
+-- 必须 READY 后再发起
+nbdash.on("ready", function()
+    sys.taskInit(function()
+        sys.wait(200)
+        nbdash.raw_read(nbdash.BOARD_DIS, 0x26, 2)   -- 示例: 车速原始寄存器
+    end)
+end)
 ```
 
-## 遥测字段与寄存器映射
+注意：
 
-| 字段 | 常量 | 板 | 寄存器 | 单位/说明 |
-| --- | --- | --- | --- | --- |
-| 车速 | FIELD_SPEED | DIS(0x01) | 0x26 | km/h |
-| 功率 | FIELD_POWER | DIS | 0xBD | W，负数=动能回收 |
-| 电量 | FIELD_BATTERY | DIS | 0xB5 | % |
-| 电压 | FIELD_VOLTAGE | DIS | 0x33 | V |
-| 仪表状态 | FIELD_DIS_STATUS | DIS | 0xB2 | bit1=锁车 |
-| 主电源 | FIELD_MAIN_POWER | VCU(0x09) | 0x03 | bool |
-| 剩余续航 | FIELD_RANGE_REMAIN | DIS | 0x25 | km |
-| 预估续航 | FIELD_RANGE_EST | DIS | 0xAF | km |
-| 单次里程 | FIELD_TRIP_DIST | DIS | 0xB9 | km |
-| 运行时长 | FIELD_TRIP_TIME | DIS | 0xBA | s |
-| 胎压胎温 | FIELD_TIRE | BLE(0x04) | 0x8A | 前后轮 |
-| 本次极速 | FIELD_TRIP_MAX | DIS | 0x24 | |
-| 本次均速 | FIELD_TRIP_AVG | DIS | 0x27 | |
-| 档位 | FIELD_GEAR | DIS | 0x09 | |
-| 氮气 | FIELD_NOS | DIS | 0x5E | |
+- `raw_read` 有独立的用户挂起标志，同一时刻只能有一个未完成的 `raw_read`；
+- 内置轮询已经覆盖第 7 节字段，重复读同一寄存器没有必要；
+- payload 为原始字节（未解码），解码方式参考第 7 节「解码」列。
 
-## 凭证持久化要点
+## 11. 常见问题与排错
 
-- **广播名（ble_name）**：配对时的广播名参与 SHA-1 密钥派生（`pad16(名后16B) || authParam`），
-  重新配对后车机广播名不变则无需修改；**绝不能手改**。
-- **32 字节密钥**：`pair_done` 事件返回，写入 0x5C；务必用 `fskv` 保存。
-- **SN**：0x5B 握手时车机会下发并自动更新；一般无需手动设置。
-- **MAC**：可选保存，`nbdash.start(name, mac)` 时免扫描直连。
+### Q1：扫描 → 连接 → 配对 → 又开始扫描 → 重新配对，死循环？
+
+**历史 bug（已修复）**：旧版 `pair()` 无防重入，`connected` 事件每次重连都触发，
+若脚本在 `on("connected")` 里无条件 `pair()`，每次刚连上就被断开，握手永远走不完。
+
+当前版本三层防护：
+
+1. **防重入**：配对进行中重复 `pair()` 直接返回 false（日志 `配对已在进行中`）；
+2. **重连退避**：掉线后 2s→3s→…→12s 再重连，不再 1s 疯狂扫描；
+3. **熔断**：连续 5 次 `fail` 自动停止重连，直到再次调用 `nbdash.start()`。
+
+若仍出现循环，检查脚本：
+- 不要在 `on("fail")` 里立刻 `stop()+start()`（交给组件自动重试）；
+- 只在需要时配对（如示例中判断本地是否已有 key）。
+
+### Q2：`fail: 0x5B 校验失败：广播名不匹配`
+
+`nbdash.cred()` 设置的广播名与配对时不一致（KDF 材料变了）。
+用 fskv 里保存的原始广播名重新 `cred()`，不要手输。
+
+### Q3：`pair_fail: 车辆已配对，无需重新配对`
+
+车机已与其它设备（通常是手机 App）配对。先在原 App 解绑，或车机恢复出厂/复位配对，
+再对本组件重新配对。
+
+### Q4：`pair_fail: 等待 P 键超时`
+
+`pair_ready` 后 60 秒内未按 P 键。注意是**短按**一次；部分车型需要先上电开机。
+
+### Q5：`fail: 车辆未配对（0x5B idx=0），请先执行配对`
+
+设置了密钥但车辆认为尚未配对（如车机复位过、或 key 与车机不匹配）。
+重新走一遍配对流程即可（本地旧 key 会被 `pair_done` 的新 key 覆盖）。
+
+### Q6：`fail: 帧校验失败，需重连` / `密钥不匹配`
+
+本地 key 与车机不一致（常见于换车、复制错 key、车机重新配对过）。
+确认 fskv 里的 key 是对应车辆的；不行就重新配对。
+
+### Q7：一直收不到 `ready`，握手超时
+
+- 确认 `cred()` 在 `start()` 前调用且参数完整（name + key）；
+- 观察串口日志（tag `NB_SESS`/`NB_BLE`/`nbdash`）确认是否连上了别的设备
+  （自动发现模式附近有多个 Ninebot 设备时会连第一个匹配的，建议定点模式）；
+- 车机需处于可连接状态（部分车型锁车后一段时间会关 BLE）。
+
+### Q8：`info()` 返回 nil 或字段少
+
+- nil：组件未启动或一条遥测都没收到（未 READY）；
+- 字段少：轮询按新鲜度窗口节流，刚连接几秒内数据逐步补齐；
+  胎压窗口 75s，出现更慢。
+
+### Q9：`fail` 连发 5 次后不再重连了
+
+这是熔断保护。排查原因（Q2~Q7）后调用 `nbdash.start(...)` 重启，
+或 `stop()` 后重新 `start()`。
+
+## 12. 注意事项与限制
+
+1. **与 `nimble` 库互斥**：两者都会初始化 NimBLE 主机，同时使用会冲突。
+2. `pair()` 只能对**未配对**或**本组件已配对**的车辆使用；车机被第三方配对时必须先解绑。
+3. 组件是只读实现：不支持写寄存器/解锁/鸣笛等控制命令（协议只实现了 0x01 读与配对握手）。
+4. 单连接设计：同一时间只连接一台车机；`start()` 换目标前请先 `stop()`。
+5. 事件回调在 Lua 主任务执行，回调内不要长时间阻塞（会延迟后续事件）。
+6. 凭证（广播名/密钥）只存内存，重启即失，**必须 fskv 持久化**（见第 8 节）。
+7. 遥测轮询间隔 40ms、每轮只发一个请求且跳过新鲜字段，对车机压力与原厂仪表相当；
+   不要再额外高频调用 `raw_read` 打同一批寄存器。
+8. MTU 协商目标 247；发送帧由组件按 MTU 自动分片，Lua 层无需关心。
+
+## 13. 附：组件构成与构建接入
+
+```
+LuatOS/components/nbdash/
+├── inc/          nb_ble.h nb_config.h nb_crypto.h nb_framer.h nb_log.h
+│                 nb_session.h nb_telemetry.h        （移植自 ESP32-NBDASH，GPL-3.0-only）
+└── src/          nb_ble.c nb_crypto.c nb_framer.c nb_session.c nb_telemetry.c
+                  luat_lib_nbdash.c                  （Lua 绑定 + worker + 事件派发）
+```
+
+按 `docs/new_component.md` 流程的接入点：
+
+1. 代码：`LuatOS/components/nbdash/`
+2. `components/luat/CMakeLists.txt`：`CONFIG_BT_ENABLED` 时追加 src 目录与 include 目录
+3. `components/luat/port/luat_base_idf5.c`：`{"nbdash", luaopen_nbdash}`
+4. `LuatOS/luat/include/luat_libs.h`：`luaopen_nbdash` 声明
+5. `include/luat_conf_bsp.h`：`#define LUAT_USE_NBDASH 1`
+
+协议核心文件保留原始 GPL-3.0-only 许可头（移植自 NinebotDash）。
+**固件编译由用户手动执行。**
+
+移植适配备注：IDF v5.1.6 的 NimBLE 中 `ble_gatt_svc/chr/dsc` 的 `uuid` 字段是值类型
+（`ble_uuid_any_t`），比较需取 `&x->uuid.u`——与 ESP32-NBDASH 原工程（指针类型）不同，
+本组件副本已适配。

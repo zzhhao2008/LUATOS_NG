@@ -110,6 +110,10 @@ static const nb_field_t k_poll_fields[] = {
 static struct {
     bool     ble_inited;         /* NimBLE 已初始化 */
     bool     started;            /* 用户已调用 start, worker 负责自动重连 */
+    bool     pairing;            /* 配对流程进行中（防止 pair() 重入导致断链循环） */
+
+    /* 连续会话失败计数（熔断: 达到阈值停止自动重连） */
+    int      fail_streak;
 
     /* 原始寄存器读请求（nbdash.raw_read） */
     bool     user_pend;
@@ -120,6 +124,7 @@ static struct {
     size_t   poll_idx;
     uint32_t last_poll_ms;
     uint32_t last_start_ms;
+    uint32_t reconn_ms;          /* 自动重连退避间隔, 连接成功后归零 */
 
     /* 遥测快照 */
     nb_telemetry_t tele;
@@ -175,6 +180,7 @@ static void ble_on_found(const char *name)
 
 static void ble_on_connected(uint16_t mtu)
 {
+    G.reconn_ms = 0;            /* 连接成功, 重连退避归零 */
     nb_session_on_connected(nb_now_ms());
     push_ev(EV_CONNECTED, (int)mtu, 0, NULL, 0);
 }
@@ -204,11 +210,19 @@ static void sess_on_state(nb_sess_state_t st, const char *msg)
 
 static void sess_on_fail(const char *reason)
 {
+    /* 连续失败熔断: 达到阈值后停止自动重连, 交还控制权给 Lua */
+    G.fail_streak++;
+    if (G.fail_streak >= 5) {
+        G.fail_streak = 0;
+        G.started = false;
+        LLOGE("连续会话失败, 已停止自动重连; 排查后重新调用 nbdash.start()");
+    }
     push_ev(EV_FAIL, 0, 0, reason, strlen(reason) + 1);
 }
 
 static void sess_on_ready(void)
 {
+    G.fail_streak = 0;
     push_ev(EV_READY, 0, 0, NULL, 0);
 }
 
@@ -256,6 +270,8 @@ static void sess_on_pair_ready(void)
 static void sess_on_pair_done(const uint8_t key[32])
 {
     /* 配对成功: 新密钥存入本地凭证, 由 Lua 层负责持久化 */
+    G.pairing = false;
+    G.fail_streak = 0;
     nb_credentials_t cred = *nb_session_credentials();
     memcpy(cred.key, key, 32);
     cred.key_len = 32;
@@ -265,6 +281,7 @@ static void sess_on_pair_done(const uint8_t key[32])
 
 static void sess_on_pair_fail(const char *reason)
 {
+    G.pairing = false;
     push_ev(EV_PAIR_FAIL, 0, 0, reason, strlen(reason) + 1);
 }
 
@@ -301,10 +318,14 @@ static void nbdash_worker(void *arg)
         uint32_t now = nb_now_ms();
 
         if (!nb_ble_connected()) {
-            /* 自动重连（含配对断链后的重建） */
-            if ((uint32_t)(now - G.last_start_ms) >= 1000) {
+            /* 自动重连（含配对断链后的重建），带退避避免扫描/连接死循环 */
+            if ((uint32_t)(now - G.last_start_ms) >= G.reconn_ms) {
                 G.last_start_ms = now;
                 nb_ble_start();
+                /* 退避: 2s → 3s → … → 12s 封顶; 连接成功后由 on_connected 归零 */
+                G.reconn_ms = (G.reconn_ms < 1000) ? 2000
+                            : (G.reconn_ms < 11000) ? (G.reconn_ms + 1000)
+                            : 12000;
             }
             continue;
         }
@@ -507,6 +528,8 @@ static int l_nbdash_start(lua_State *L)
 
     nb_ble_set_target(name, mac, have_mac);
     G.started = true;
+    G.fail_streak = 0;      /* 重新启动时复位熔断计数 */
+    G.reconn_ms = 0;
     G.last_start_ms = nb_now_ms();
     int rc = nb_ble_start();
     lua_pushboolean(L, rc >= 0 ? 1 : 0);
@@ -523,6 +546,9 @@ static int l_nbdash_stop(lua_State *L)
 {
     (void)L;
     G.started = false;
+    G.pairing = false;
+    G.fail_streak = 0;
+    G.reconn_ms = 0;
     if (G.ble_inited) {
         nb_ble_stop();
     }
@@ -661,6 +687,8 @@ static int l_nbdash_cred(lua_State *L)
 @usage
 -- 配对会断开重连并重发握手; 之后按车上的 P 键
 -- 成功后 pair_done 事件返回 32 字节新密钥
+-- 注意: 配对进行中重复调用是空操作, 且 connected 事件每次重连都会触发,
+--       请勿在 on("connected") 中无条件调用本函数造成断链循环
 nbdash.pair()
 */
 static int l_nbdash_pair(lua_State *L)
@@ -670,14 +698,20 @@ static int l_nbdash_pair(lua_State *L)
         lua_pushboolean(L, 0);
         return 1;
     }
+    if (G.pairing) {
+        LLOGW("配对已在进行中, 忽略重复调用");
+        lua_pushboolean(L, 0);
+        return 1;
+    }
     nb_credentials_t cred = *nb_session_credentials();
     if (cred.ble_name[0] == '\0') {
         LLOGW("缺少广播名(KDF材料), 先调用 nbdash.cred() 或使用自动发现");
         lua_pushboolean(L, 0);
         return 1;
     }
+    G.pairing = true;
     nb_session_begin_pairing(nb_now_ms());
-    /* 断链触发重新握手, worker 会自动重连 */
+    /* 断链触发重新握手, worker 会自动重连（带退避） */
     nb_ble_stop();
     lua_pushboolean(L, 1);
     return 1;
@@ -691,6 +725,7 @@ static int l_nbdash_pair(lua_State *L)
 static int l_nbdash_pair_abort(lua_State *L)
 {
     (void)L;
+    G.pairing = false;
     nb_session_abort_pairing();
     return 0;
 }
