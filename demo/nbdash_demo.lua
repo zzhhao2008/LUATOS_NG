@@ -1,11 +1,13 @@
 --[[
 nbdash 完整应用示例 — 九号车机蓝牙配对与车辆信息读取
 
-覆盖流程:
-  1. 本地无凭证 → 自动发现车机 → 配对(P键) → 持久化凭证
-  2. 本地有凭证 → 定点连接(可选免扫描直连) → 认证 → 周期读取车辆信息
-  3. 掉线自动重连(带退避) / 连续失败熔断后的手动恢复
+推荐流程(对齐原版 App):
+  1. 本地无凭证 → nbdash.scan() 仅扫描, 候选经 "scan" 事件上报(名字/RSSI/MAC)
+  2. 用户(UI 列表/按键)选定车机后 → nbdash.connect(name, mac) 定点连接
+  3. connected 事件里 → nbdash.pair() 配对(P键)
+  4. pair_done 保存凭证; 日常模式 cred+connect 直连读数
 
+掉线自动重连(带退避) / 连续失败熔断 / 配对受控恢复均由组件处理
 API 详情见 docs/nbdash.md
 依赖: nbdash 组件固件 + fskv + sys 框架
 ]]
@@ -20,24 +22,33 @@ fskv.init()
 -- 1. 事件注册
 ------------------------------------------------------------
 
--- 自动发现模式发现候选车机(定点模式不触发)
-nbdash.on("found", function(name)
-    log.info("nbdash", "发现车机:", name)
+-- 步骤1: 扫描结果(不自动连接); 在此把候选加入你的 UI 列表
+nbdash.on("scan", function(name, rssi, mac)
+    log.info("nbdash", string.format("发现 %s rssi=%d", name, rssi),
+             mac and mac:toHex() or "")
+end)
+nbdash.on("scan_done", function()
+    log.info("nbdash", "扫描结束, 等待用户选择")
 end)
 
--- 链路就绪(每次重连都会触发!)
+-- 旧流程兼容: start() 自动发现模式发现候选时触发
+nbdash.on("found", function(name)
+    log.info("nbdash", "自动发现", name)
+end)
+
+-- 步骤3: 链路就绪(每次重连都会触发; pair() 内部有防重入)
 nbdash.on("connected", function(mtu)
     log.info("nbdash", "链路就绪 MTU=" .. mtu)
-    -- 仅当本地没有密钥时才发起配对; 已配对设备不要在这里配对
-    -- pair() 内部有防重入保护, 重复调用是空操作
+    -- 仅当本地没有密钥时才发起配对; 已配对设备走日常认证流程
     if not fskv.get(NB_KEY_KEY) then
         nbdash.pair()
     end
 end)
 
--- 链路断开(组件会带退避自动重连)
+-- 链路断开(非配对状态下组件带退避自动重连)
 nbdash.on("disconnected", function(reason)
-    log.warn("nbdash", "链路断开 reason=" .. string.format("0x%02X", reason), "将自动重连")
+    log.warn("nbdash", "链路断开 reason=" .. string.format("0x%02X", reason),
+             "将自动重连")
 end)
 
 -- 0x5D 认证通过, 进入只读会话, 轮询自动开始
@@ -46,12 +57,23 @@ nbdash.on("ready", function()
 end)
 
 -- 会话失败(组件自动重试; 连续 5 次会熔断停止重连)
+local failCount = 0
 nbdash.on("fail", function(reason)
+    failCount = failCount + 1
     log.warn("nbdash", "会话失败:", reason)
-    -- 需要时可在延迟后重启(不要立刻 stop+start, 交给组件自动重试):
-    -- sys.timerStart(function()
-    --     if not nbdash.connected() then nbdash.start(fskv.get(NB_NAME_KEY)) end
-    -- end, 15000)
+    -- 与组件熔断同步: 连续 5 次失败后 15 秒自动重启一次
+    if failCount >= 5 then
+        failCount = 0
+        sys.timerStart(function()
+            if not nbdash.connected() then
+                local n, k = fskv.get(NB_NAME_KEY), fskv.get(NB_KEY_KEY)
+                if n and k then
+                    nbdash.cred(n, k)
+                    nbdash.connect(n, fskv.get(NB_MAC_KEY))
+                end
+            end
+        end, 15000)
+    end
 end)
 
 -- 配对: 车机已就绪, 等待用户按 P 键
@@ -59,7 +81,7 @@ nbdash.on("pair_ready", function()
     log.info("nbdash", ">>> 请在 60 秒内短按车上的 P 键 <<<")
 end)
 
--- 配对成功: 保存三件套凭证
+-- 步骤4: 配对成功, 保存三件套凭证
 nbdash.on("pair_done", function(key)
     log.info("nbdash", "配对成功, 密钥=" .. key:toHex())
     fskv.set(NB_NAME_KEY, nbdash.target())
@@ -69,7 +91,7 @@ end)
 
 nbdash.on("pair_fail", function(reason)
     log.error("nbdash", "配对失败:", reason)
-    -- 常见: 车辆已配对(需在原App解绑) / 等待P键超时 / 校验失败
+    -- 常见: 等待P键超时 / 校验失败(勿提前按P) / 等待按P键期间链路断开
 end)
 
 -- 原始寄存器读回包(raw_read 专用)
@@ -82,7 +104,7 @@ nbdash.on("read_timeout", function(board, reg)
 end)
 
 ------------------------------------------------------------
--- 2. 启动: 有凭证走日常连接, 没有则自动发现+配对
+-- 2. 启动: 有凭证走日常连接, 没有则仅扫描
 ------------------------------------------------------------
 
 local name = fskv.get(NB_NAME_KEY)
@@ -91,15 +113,25 @@ local mac  = fskv.get(NB_MAC_KEY)
 
 if name and key then
     nbdash.cred(name, key)
-    nbdash.start(name, mac)     -- mac 为 nil 时退化为定点扫描
+    nbdash.connect(name, mac)   -- mac 为 nil 时退化为定点扫描
     log.info("nbdash", "日常模式: 定点连接", name)
 else
-    nbdash.start()              -- 不带参数 = 自动发现
-    log.info("nbdash", "首次使用: 自动发现并配对")
+    nbdash.scan(15000)
+    log.info("nbdash", "首次使用: 扫描并选择车辆配对")
 end
 
 ------------------------------------------------------------
--- 3. 周期读取并输出车辆信息
+-- 3. 用户选择回调(由你的 UI 列表/按键调用)
+--    选中后定点连接; connected 事件里自动进入配对
+------------------------------------------------------------
+function selectVehicle(selectedName, selectedMac)
+    if selectedName and selectedName ~= "" then
+        nbdash.connect(selectedName, selectedMac)
+    end
+end
+
+------------------------------------------------------------
+-- 4. 周期读取并输出车辆信息
 ------------------------------------------------------------
 
 sys.taskInit(function()
@@ -124,7 +156,7 @@ sys.taskInit(function()
 end)
 
 ------------------------------------------------------------
--- 4. (可选) 原始寄存器访问示例
+-- 5. (可选) 原始寄存器访问示例
 --    认证通过 200ms 后读一次车速原始寄存器, 回包见 "read" 事件
 ------------------------------------------------------------
 -- nbdash.on("ready", function()

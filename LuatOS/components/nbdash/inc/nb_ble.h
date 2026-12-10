@@ -12,8 +12,10 @@ extern "C" {
 #endif
 
 typedef struct {
-    /** 连接到已发现的目标（配对模式下定为目标前触发，便于上层保存广播名） */
-    void (*on_found)(const char *name);
+    /** 发现候选设备（扫描模式或自动发现时）；mac 为 6 字节对端地址 */
+    void (*on_found)(const char *name, int rssi, const uint8_t *mac);
+    /** 仅扫描模式自然结束（超时） */
+    void (*on_scan_done)(void);
     void (*on_connected)(uint16_t mtu);
     void (*on_disconnected)(int reason);
     void (*on_data)(const uint8_t *data, size_t len);
@@ -31,7 +33,18 @@ void nb_ble_init(const nb_ble_cb_t *cb);
 void nb_ble_set_target(const char *name, const uint8_t *mac, bool have_mac);
 
 /**
- * 开始扫描/连接。
+ * 仅扫描：发现候选即回调 on_found（带名字/RSSI/MAC），不自动连接。
+ * 每个地址一次扫描会话内只上报一次。
+ * @param duration_ms 扫描时长，0 表示一直扫到 nb_ble_scan_stop()
+ * @return 1 已启动；0 已在扫描/连接中；-1 协议栈尚未就绪（稍后重试）
+ */
+int nb_ble_scan_start(uint32_t duration_ms);
+
+/** 停止仅扫描（不会触发 on_scan_done） */
+void nb_ble_scan_stop(void);
+
+/**
+ * 开始扫描/连接（连接流程）。
  * @return 1 已启动；0 已在扫描/连接中；-1 协议栈尚未就绪（稍后重试）
  */
 int nb_ble_start(void);

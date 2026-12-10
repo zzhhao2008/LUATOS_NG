@@ -18,9 +18,9 @@
 
 #define NB_AUTH_TIMEOUT_MS      2500
 #define NB_REQ_TIMEOUT_MS       450
-#define NB_PAIR_READY_WAIT_MS   15000
+#define NB_PAIR_READY_WAIT_MS   20000
 #define NB_PAIR_KEY_WAIT_MS     60000
-#define NB_PAIR_RETRY_READY_MS  1000
+#define NB_PAIR_RETRY_READY_MS  1500
 #define NB_PAIR_RETRY_KEY_MS    2000
 #define NB_PAIR_VERIFY_MS       3000
 
@@ -165,12 +165,12 @@ static void handle_precomm(const uint8_t *pkt, size_t n, uint32_t now)
     if (S.pairing) {
         uint8_t name16[16];
 
-        if (idx != 0) {
-            pair_fail("车辆已配对，无需重新配对");
-            return;
-        }
-        if (S.cred.sn_len == 0) {
-            pair_fail("未能从 0x5B 取得 SN");
+        /* 与原版 App 一致: 不检查 0x5B 回包 idx, 已配对车辆同样可以
+           通过 P 键确认流程重新配对（覆盖密钥） */
+
+        /* 0x5D 验证帧需要 SN; 无 SN 说明回包格式异常 */
+        if (sn_len == 0) {
+            pair_fail("车辆握手回包缺少 SN");
             return;
         }
 

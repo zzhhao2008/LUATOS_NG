@@ -61,6 +61,11 @@ static struct {
     uint8_t  target_mac[6];
     bool     have_mac;
     bool     auto_discover;   /* target_name 为空 → 按广播名特征自动挑选 */
+    bool     scan_only;       /* 仅扫描模式: 发现即回调, 不连接 */
+
+    /* 仅扫描会话内的地址去重 */
+    uint8_t  seen[20][6];
+    int      seen_n;
 
     uint8_t  own_addr_type;
     volatile uint16_t conn_handle;
@@ -325,12 +330,49 @@ static void handle_disc(const struct ble_gap_event *event)
                                 event->disc.length_data) != 0) {
         return;
     }
-    if (!fields.name || fields.name_len == 0 || fields.name_len > 32) {
+    const char *nm = (fields.name && fields.name_len > 0 &&
+                      fields.name_len <= 32) ? (const char *)fields.name : NULL;
+    nlen = nm ? fields.name_len : 0;
+    if (nm) {
+        memcpy(name, fields.name, nlen);
+        name[nlen] = '\0';
+    } else {
+        name[0] = '\0';
+    }
+
+    if (B.scan_only) {
+        /* 仅扫描模式: 判定候选 → 去重 → 回调, 不连接 */
+        bool match = false;
+        if (nlen > 0) {
+            if (B.target_name[0] != '\0' && strcmp(name, B.target_name) == 0) {
+                match = true;   /* 已选定目标: 精确匹配也上报 */
+            } else if (looks_like_ninebot_name(name, nlen)) {
+                match = true;
+            } else if (adv_advertises_nus(&fields)) {
+                match = true;
+            }
+        } else if (adv_advertises_nus(&fields)) {
+            match = true;
+        }
+        if (!match) {
+            return;
+        }
+        /* 地址去重（一次扫描会话内同一设备只上报一次） */
+        for (int i = 0; i < B.seen_n; i++) {
+            if (memcmp(B.seen[i], event->disc.addr.val, 6) == 0) {
+                return;
+            }
+        }
+        if (B.seen_n < (int)(sizeof(B.seen) / sizeof(B.seen[0]))) {
+            memcpy(B.seen[B.seen_n], event->disc.addr.val, 6);
+            B.seen_n++;
+        }
+        if (B.cb.on_found) {
+            B.cb.on_found(nlen > 0 ? name : "", event->disc.rssi,
+                          event->disc.addr.val);
+        }
         return;
     }
-    nlen = fields.name_len;
-    memcpy(name, fields.name, nlen);
-    name[nlen] = '\0';
 
     if (!B.auto_discover) {
         /* 定点模式：广播名必须完全一致 */
@@ -350,7 +392,8 @@ static void handle_disc(const struct ble_gap_event *event)
                  by_nus ? "广播含 NUS" : "名字匹配");
         memcpy(B.target_name, name, nlen + 1);
         if (B.cb.on_found) {
-            B.cb.on_found(B.target_name);
+            B.cb.on_found(B.target_name, event->disc.rssi,
+                          event->disc.addr.val);
         }
     }
 
@@ -371,6 +414,16 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_DISC_COMPLETE:
+        if (B.scan_only && B.state == ST_SCANNING) {
+            /* 仅扫描会话自然结束 */
+            B.scan_only = false;
+            B.state = ST_IDLE;
+            ESP_LOGI(TAG, "仅扫描结束");
+            if (B.cb.on_scan_done) {
+                B.cb.on_scan_done();
+            }
+            return 0;
+        }
         if (B.state == ST_SCANNING) {
             /* 扫描被意外终止（超时/控制器复位）→ 续扫。
                先退回 IDLE，否则 start_scan 会因状态仍是 SCANNING 而直接返回 */
@@ -512,6 +565,54 @@ void nb_ble_set_target(const char *name, const uint8_t *mac, bool have_mac)
     }
 }
 
+int nb_ble_scan_start(uint32_t duration_ms)
+{
+    if (!B.synced) {
+        return -1;
+    }
+    if (B.state == ST_SCANNING && B.scan_only) {
+        return 0;               /* 已在仅扫描中 */
+    }
+    if (B.state != ST_IDLE) {
+        return 0;               /* 连接流程占用中 */
+    }
+    ble_gap_disc_cancel();
+    memset(&B.seen, 0, sizeof(B.seen));
+    B.seen_n = 0;
+    B.scan_only = true;
+
+    struct ble_gap_disc_params params;
+    memset(&params, 0, sizeof(params));
+    params.itvl = NB_SCAN_ITVL;
+    params.window = NB_SCAN_WINDOW;
+    params.passive = 0;
+    params.filter_duplicates = 0;
+    params.limited = 0;
+
+    B.state = ST_SCANNING;
+    int rc = ble_gap_disc(B.own_addr_type,
+                          (duration_ms > 0) ? duration_ms : BLE_HS_FOREVER,
+                          &params, gap_event_cb, NULL);
+    if (rc != 0) {
+        B.scan_only = false;
+        B.state = ST_IDLE;
+        ESP_LOGE(TAG, "仅扫描启动失败 rc=%d", rc);
+        return -1;
+    }
+    ESP_LOGI(TAG, "仅扫描启动 %ums", (unsigned)duration_ms);
+    return 1;
+}
+
+void nb_ble_scan_stop(void)
+{
+    if (B.scan_only) {
+        ble_gap_disc_cancel();
+        B.scan_only = false;
+        B.state = ST_IDLE;
+        ESP_LOGI(TAG, "仅扫描手动停止");
+    }
+}
+
 int nb_ble_start(void)
 {
     if (!B.synced) {
@@ -539,6 +640,7 @@ int nb_ble_start(void)
 void nb_ble_stop(void)
 {
     ble_gap_disc_cancel();
+    B.scan_only = false;
     if (B.conn_handle != BLE_HS_CONN_HANDLE_NONE) {
         ble_gap_terminate(B.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
     }
