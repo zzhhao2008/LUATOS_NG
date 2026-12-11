@@ -455,7 +455,21 @@ int nb_frame_parse(nb_cipher_t *c, const uint8_t *pkt, size_t n, nb_resp_t *out)
 
     tail = n - 6;
     blen = (size_t)plen + 4;
-    serial = ((uint32_t)pkt[tail + 4] << 8) | (uint32_t)pkt[tail + 5];
+    /* 帧内只携带 32 位 serial 的低 16 位；高 16 位由本端 rx 计数推断回绕，
+       与 NinebotDash NinebotV2SessionCipher.decryptFrame 一致。
+       只取 16 位会在连续会话约 6.5 万帧后回绕失效。 */
+    {
+        uint32_t low = ((uint32_t)pkt[tail + 4] << 8) | (uint32_t)pkt[tail + 5];
+        uint32_t high = c->rx & 0xFFFF0000u;
+
+        if ((low & 0x8000u) == 0 && (c->rx & 0x8000u) != 0) {
+            if (high >= 0xFFFF0000u) {
+                return -2;      /* serial 已耗尽 */
+            }
+            high += 0x10000u;
+        }
+        serial = high | low;
+    }
 
     if (serial == 0) {
         uint8_t mask[16];
@@ -502,7 +516,7 @@ int nb_frame_parse(nb_cipher_t *c, const uint8_t *pkt, size_t n, nb_resp_t *out)
     return 0;
 }
 
-int nb_precomm_parse(const uint8_t *pkt, size_t n, const char *ble_name,
+int nb_precomm_parse(const uint8_t *pkt, size_t n, const char *ble_name, uint8_t ble_board,
                      uint8_t ap16[16], uint8_t *sn, uint8_t *sn_len, uint8_t *idx)
 {
     nb_cipher_t c;
@@ -515,20 +529,25 @@ int nb_precomm_parse(const uint8_t *pkt, size_t n, const char *ble_name,
     if (n < 13 || (uint8_t)pkt[2] < 16) {
         return -1;
     }
+    /* 与原版 NinebotV2ReadOnlySession 一致: payload 上限 80B（authParam 16B + SN ≤ 64B） */
+    if ((uint8_t)pkt[2] > 80) {
+        return -1;
+    }
 
     nb_cipher_precomm(&c, ble_name);
     rc = nb_frame_parse(&c, pkt, n, &r);
     if (rc != 0) {
         return rc;
     }
-    if (r.cmd != 0x5B) {
+    /* 原版严格校验: 回包必须来自车机 BLE 板(0x04) 且发往 App 板(0x3E) */
+    if (r.cmd != 0x5B || r.src != ble_board || r.dst != 0x3E) {
         return -1;
     }
 
     memcpy(ap16, r.payload, 16);
     uint8_t remain = (uint8_t)(r.len - 16);
-    if (remain > 32) {
-        remain = 32;
+    if (remain > 64) {
+        remain = 64;
     }
     memcpy(sn, r.payload + 16, remain);
     *sn_len = remain;

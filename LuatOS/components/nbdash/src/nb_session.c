@@ -17,12 +17,16 @@
 #define TAG "NB_SESS"
 
 #define NB_AUTH_TIMEOUT_MS      2500
-#define NB_REQ_TIMEOUT_MS       450
+/* NB_REQ_TIMEOUT_MS 来自 nb_config.h（CONFIG_NB_REQ_TIMEOUT_MS） */
 #define NB_PAIR_READY_WAIT_MS   20000
 #define NB_PAIR_KEY_WAIT_MS     60000
 #define NB_PAIR_RETRY_READY_MS  1500
 #define NB_PAIR_RETRY_KEY_MS    2000
 #define NB_PAIR_VERIFY_MS       3000
+
+/* 0x5B 预通信同链重发（对齐原版 App: 2s 一次, 最多 3 次） */
+#define NB_PRECOMM_RETRY_MS     2000
+#define NB_PRECOMM_MAX_TRIES    3
 
 /* 原始字节日志（CONFIG_NB_LOG_HEX 开启时生效） */
 #if CONFIG_NB_LOG_HEX
@@ -57,6 +61,7 @@ static struct {
     uint32_t auth_deadline;
     uint32_t pair_deadline;
     uint32_t last_5c_ms;
+    uint8_t  precomm_tries;   /* 0x5B 已发送次数 */
 } S;
 
 /* ------------------------------------------------------------------ */
@@ -143,12 +148,13 @@ static void pair_fail(const char *reason)
 static void handle_precomm(const uint8_t *pkt, size_t n, uint32_t now)
 {
     uint8_t ap[16];
-    uint8_t sn[32];
+    uint8_t sn[64];
     uint8_t sn_len = 0;
     uint8_t idx = 0;
     int rc;
 
-    rc = nb_precomm_parse(pkt, n, S.cred.ble_name, ap, sn, &sn_len, &idx);
+    rc = nb_precomm_parse(pkt, n, S.cred.ble_name, S.cred.ble_board,
+                          ap, sn, &sn_len, &idx);
     if (rc != 0) {
         NB_LOGW(TAG, "0x5B 解析失败 rc=%d（检查广播名是否与配对时一致）", rc);
         session_fail("0x5B 校验失败：广播名不匹配");
@@ -191,6 +197,16 @@ static void handle_precomm(const uint8_t *pkt, size_t n, uint32_t now)
     }
 
     if (idx == 0) {
+        if (S.cred.key_len == 0) {
+            /* 首次配对场景: 车辆"未配对"是正常状态, 保持链路等 Lua 调 pair()。
+               若在这里 session_fail, 上层会断链重连, 把 connected→pair() 的
+               时间窗口破坏掉, 表现为"刚连上就断开、永远进不了配对"。 */
+            S.state = NB_SESS_IDLE;
+            if (S.io.on_state) {
+                S.io.on_state(NB_SESS_IDLE, "车辆未配对，等待发起配对");
+            }
+            return;
+        }
         session_fail("车辆未配对（0x5B idx=0），请先执行配对");
         return;
     }
@@ -220,6 +236,11 @@ static void handle_auth(const nb_resp_t *r)
     if (r->cmd != 0x5D) {
         return;
     }
+    /* 原版严格校验回包来源与去向，避免误认其它板/设备的同 cmd 帧 */
+    if (r->src != S.cred.ble_board || r->dst != 0x3E) {
+        NB_LOGW(TAG, "忽略异常 0x5D 回包 src=0x%02X dst=0x%02X", r->src, r->dst);
+        return;
+    }
     if (r->idx != 1) {
         session_fail("密钥不匹配（0x5D idx != 1）");
         return;
@@ -234,6 +255,10 @@ static void handle_auth(const nb_resp_t *r)
 static void handle_pair(const nb_resp_t *r, uint32_t now)
 {
     if (r->cmd == 0x5C) {
+        if (r->src != S.cred.ble_board || r->dst != 0x3E) {
+            NB_LOGW(TAG, "忽略异常 0x5C 回包 src=0x%02X dst=0x%02X", r->src, r->dst);
+            return;
+        }
         if (r->idx == 0) {
             if (S.state == NB_SESS_PAIR_WAIT_READY) {
                 S.pair_deadline = now + NB_PAIR_KEY_WAIT_MS;
@@ -335,12 +360,13 @@ void nb_session_on_connected(uint32_t now_ms)
     }
 
     nb_cipher_precomm(&S.cipher, S.cred.ble_name);
+    S.precomm_tries = 1;
     set_state(NB_SESS_PRECOMM, "发送 0x5B 预通信");
     if (send_frame(S.cred.ble_board, 0x5B, 0x00, NULL, 0) != 0) {
         session_fail("发送 0x5B 失败");
         return;
     }
-    S.auth_deadline = now_ms + NB_AUTH_TIMEOUT_MS;
+    S.auth_deadline = now_ms + NB_PRECOMM_RETRY_MS;
 }
 
 void nb_session_on_disconnected(void)
@@ -418,6 +444,22 @@ void nb_session_tick(uint32_t now_ms)
 
     switch (S.state) {
     case NB_SESS_PRECOMM:
+        if ((int32_t)(now_ms - S.auth_deadline) >= 0) {
+            if (S.precomm_tries < NB_PRECOMM_MAX_TRIES) {
+                S.precomm_tries++;
+                NB_LOGW(TAG, "0x5B 无响应，同链重发 (%u/%u)",
+                        (unsigned)S.precomm_tries, (unsigned)NB_PRECOMM_MAX_TRIES);
+                if (send_frame(S.cred.ble_board, 0x5B, 0x00, NULL, 0) != 0) {
+                    session_fail("发送 0x5B 失败");
+                    break;
+                }
+                S.auth_deadline = now_ms + NB_PRECOMM_RETRY_MS;
+            } else {
+                session_fail("握手超时");
+            }
+        }
+        break;
+
     case NB_SESS_AUTH:
         if ((int32_t)(now_ms - S.auth_deadline) >= 0) {
             session_fail("握手超时");

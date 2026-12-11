@@ -17,7 +17,7 @@ extern "C" {
 /** 车机凭证（持久化到 NVS） */
 typedef struct {
     char    ble_name[33];  /**< 配对时的广播名（KDF 材料，不可修改） */
-    uint8_t sn[32];        /**< 车辆 SN 原始字节 */
+    uint8_t sn[64];        /**< 车辆 SN 原始字节（原版上限 64B） */
     uint8_t sn_len;
     uint8_t key[32];       /**< 0x5C 写入的 32 字节密钥 */
     uint8_t key_len;

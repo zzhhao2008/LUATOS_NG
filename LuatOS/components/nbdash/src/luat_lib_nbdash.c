@@ -101,11 +101,13 @@ typedef struct {
     char    name[33];
 } scan_result_t;
 
-/* 轮询字段表（按 CONFIG 开关裁剪） */
+/* 轮询字段表（按 CONFIG 开关裁剪）
+   注意: TRIP_MAX/TRIP_AVG 只做有效性校验、不产出可用数据, 不放进轮询表,
+   否则每轮白占 2 个请求（原版同样不轮询这两项）。 */
 static const nb_field_t k_poll_fields[] = {
     NB_F_SPEED, NB_F_POWER, NB_F_BATTERY, NB_F_VOLTAGE,
     NB_F_DIS_STATUS, NB_F_RANGE_REMAIN, NB_F_RANGE_EST,
-    NB_F_TRIP_DIST, NB_F_TRIP_TIME, NB_F_TRIP_MAX, NB_F_TRIP_AVG,
+    NB_F_TRIP_DIST, NB_F_TRIP_TIME,
 #if CONFIG_NB_ENABLE_TIRE
     NB_F_TIRE,
 #endif
@@ -116,6 +118,16 @@ static const nb_field_t k_poll_fields[] = {
 };
 #define NB_POLL_FIELDS (sizeof(k_poll_fields) / sizeof(k_poll_fields[0]))
 
+/* 电压备用探测候选（对齐原版 nb_poller: 0x33 无数据时逐个试探） */
+static const nb_reg_t k_volt_cand[] = {
+    { 0x01, 0x33, 2 },
+    { 0x07, 0x1A, 2 },
+    { 0x06, 0x1A, 2 },
+    { 0x05, 0x1A, 2 },
+    { 0x01, 0xB1, 2 },
+};
+#define NB_VOLT_CAND_COUNT (sizeof(k_volt_cand) / sizeof(k_volt_cand[0]))
+
 /* ---------------- 全局状态 ---------------- */
 
 static struct {
@@ -123,6 +135,11 @@ static struct {
     bool     started;            /* 用户已调用 start/connect, worker 负责自动重连 */
     bool     scanning;           /* 仅扫描模式进行中（不连接） */
     bool     pairing;            /* 配对流程进行中（防止 pair() 重入导致断链循环） */
+
+    /* 仅扫描延迟启动（协议栈异步 sync 未完成 / 旧链路尚未释放时自动重试） */
+    bool     scan_pend;
+    uint32_t scan_at;
+    uint32_t scan_timeout;
 
     /* 配对期间受控恢复（对齐原版 App: 仅早期阶段允许 ≤2 次重连） */
     bool     pair_reconn;        /* 待执行一次配对重连 */
@@ -144,6 +161,14 @@ static struct {
     uint32_t last_start_ms;
     uint32_t reconn_ms;          /* 自动重连退避间隔, 连接成功后归零 */
 
+    /* 字段读取失败冷却（避免不支持的寄存器每轮白占 450ms 超时） */
+    uint32_t cool_until[NB_F_COUNT];
+    uint8_t  fail_count[NB_F_COUNT];
+
+    /* 电压寄存器候选探测 */
+    uint8_t  volt_cand;
+    bool     volt_locked;
+
     /* 遥测快照 */
     nb_telemetry_t tele;
     SemaphoreHandle_t lock;
@@ -164,10 +189,12 @@ static uint32_t nb_now_ms(void)
 /* msgbus handler 前置声明（实现在 Lua 任务上下文一节） */
 static int nbdash_ev_handler(lua_State *L, void *ptr);
 
-/* 把一个事件投递到 msgbus; data/len 为可选附带数据(拷贝, 由 handler 释放) */
+/* 把一个事件投递到 msgbus; data/len 为可选附带数据(拷贝, 由 handler 释放)
+   约定: 事件参数放在 msg.arg2（handler 读取 arg2）, a2 为保留位 */
 static void push_ev(nb_ev_t ev, int a1, int a2, const void *data, size_t len)
 {
     rtos_msg_t msg = {0};
+    (void)a2;
     msg.arg1 = (int)ev;
     msg.arg2 = a1;
     if (data && len) {
@@ -229,6 +256,15 @@ static void ble_on_disconnected(int reason)
        - 等待P键/验证阶段断链 → 立即配对失败（车辆此时应保持连接） */
     nb_sess_state_t st = nb_session_state();
     nb_session_on_disconnected();
+
+    /* 掉线后快照立即失效: 否则 info() 会一直返回掉线前的旧值, UI 冻结 */
+    if (G.lock && xSemaphoreTake(G.lock, pdMS_TO_TICKS(20)) == pdTRUE) {
+        nb_telemetry_reset(&G.tele);
+        xSemaphoreGive(G.lock);
+    }
+    memset(G.cool_until, 0, sizeof(G.cool_until));
+    memset(G.fail_count, 0, sizeof(G.fail_count));
+
     push_ev(EV_DISCONNECTED, reason, 0, NULL, 0);
 
     if (G.pairing) {
@@ -275,14 +311,35 @@ static void sess_on_state(nb_sess_state_t st, const char *msg)
 
 static void sess_on_fail(const char *reason)
 {
+    bool was_pairing = G.pairing;
+
     /* 连续失败熔断: 达到阈值后停止自动重连, 交还控制权给 Lua */
     G.fail_streak++;
     if (G.fail_streak >= 5) {
         G.fail_streak = 0;
         G.started = false;
-        LLOGE("连续会话失败, 已停止自动重连; 排查后重新调用 nbdash.start()");
+        LLOGE("连续会话失败, 已停止自动重连; 排查后重新调用 nbdash.connect()");
     }
-    push_ev(EV_FAIL, 0, 0, reason, strlen(reason) + 1);
+
+    if (was_pairing) {
+        /* 配对期间握手失败: 终止配对流程, 避免"链路活着但会话已死"的僵持 */
+        G.pairing = false;
+        G.pair_reconn = false;
+        G.pair_int_disc = false;
+    }
+
+    /* 关键: 会话失败后链路已不可用, 必须主动断链让 worker 重新握手。
+       原版 App 在 0x5B 被拒 / 0x5D 不匹配时同样 disconnect;
+       否则 worker 只依据 nb_ble_connected() 判断, 链路还挂着就永不重连。 */
+    if (G.ble_inited && nb_ble_connected()) {
+        nb_ble_stop();
+    }
+
+    if (was_pairing) {
+        push_ev(EV_PAIR_FAIL, 0, 0, reason, strlen(reason) + 1);
+    } else {
+        push_ev(EV_FAIL, 0, 0, reason, strlen(reason) + 1);
+    }
 }
 
 static void sess_on_ready(void)
@@ -291,18 +348,81 @@ static void sess_on_ready(void)
     push_ev(EV_READY, 0, 0, NULL, 0);
 }
 
+/* ---------------- 字段映射与失败冷却 ---------------- */
+
+/** 寄存器 → 字段（含电压备用候选，对齐原版 nb_app.c 的 field_from_reg） */
+static nb_field_t field_from_reg(uint8_t board, uint8_t reg)
+{
+    for (int i = 0; i < NB_F_COUNT; i++) {
+        const nb_reg_t *r = nb_field_reg((nb_field_t)i);
+        if (r && r->board == board && r->reg == reg) {
+            return (nb_field_t)i;
+        }
+    }
+    if (reg == 0x1A && (board == 0x05 || board == 0x06 || board == 0x07)) {
+        return NB_F_VOLTAGE;
+    }
+    if (reg == 0xB1 && board == 0x01) {
+        return NB_F_VOLTAGE;
+    }
+    return NB_F_COUNT;
+}
+
+/** 记录一次字段读取结果: 成功清零冷却; 失败按 15s→30s→…→300s 退避 */
+static void note_field_result(nb_field_t f, bool ok)
+{
+    if ((int)f < 0 || f >= NB_F_COUNT) {
+        return;
+    }
+    if (ok) {
+        G.fail_count[f] = 0;
+        G.cool_until[f] = 0;
+        if (f == NB_F_VOLTAGE && !G.volt_locked) {
+            const nb_reg_t *v = &k_volt_cand[G.volt_cand % NB_VOLT_CAND_COUNT];
+            G.volt_locked = true;
+            LLOGI("电压寄存器已锁定: 0x%02X:0x%02X", v->board, v->reg);
+        }
+        return;
+    }
+
+    /* 电压未锁定时直接切下一个候选, 不进入冷却（对齐原版策略） */
+    if (f == NB_F_VOLTAGE && !G.volt_locked) {
+        G.volt_cand = (uint8_t)((G.volt_cand + 1) % NB_VOLT_CAND_COUNT);
+        LLOGW("电压候选无有效回包, 切换到候选 %u", (unsigned)G.volt_cand);
+        return;
+    }
+
+    if (G.fail_count[f] < 0xFF) {
+        G.fail_count[f]++;
+    }
+    uint32_t cd = 15000;
+    for (uint8_t i = 1; i < G.fail_count[f] && cd < 300000; i++) {
+        cd *= 2;
+    }
+    if (cd > 300000) {
+        cd = 300000;
+    }
+    G.cool_until[f] = nb_now_ms() + cd;
+    LLOGW("字段 %s 读取失败(第 %u 次), 冷却 %u ms",
+          nb_field_name(f), (unsigned)G.fail_count[f], (unsigned)cd);
+}
+
 static void sess_on_read(uint8_t board, uint8_t reg,
                          const uint8_t *payload, uint8_t len)
 {
-    /* 写入遥测快照（仅匹配已知字段） */
-    for (int f = 0; f < NB_F_COUNT; f++) {
-        const nb_reg_t *r = nb_field_reg((nb_field_t)f);
-        if (r && r->board == board && r->reg == reg) {
-            if (xSemaphoreTake(G.lock, pdMS_TO_TICKS(20)) == pdTRUE) {
-                nb_telemetry_apply(&G.tele, (nb_field_t)f, payload, len, nb_now_ms());
-                xSemaphoreGive(G.lock);
-            }
-            break;
+    /* 写入遥测快照（仅匹配已知字段/电压候选） */
+    nb_field_t f = field_from_reg(board, reg);
+    if ((int)f < NB_F_COUNT) {
+        bool applied = false;
+        bool ok = false;
+        if (xSemaphoreTake(G.lock, pdMS_TO_TICKS(20)) == pdTRUE) {
+            applied = true;
+            ok = nb_telemetry_apply(&G.tele, f, payload, len, nb_now_ms());
+            xSemaphoreGive(G.lock);
+        }
+        /* 只有真正解码过才更新冷却; 偶发拿不到锁不应把字段判成失效 */
+        if (applied) {
+            note_field_result(f, ok);
         }
     }
     /* 用户原始读请求的回包 */
@@ -321,6 +441,10 @@ static void sess_on_read(uint8_t board, uint8_t reg,
 
 static void sess_on_read_timeout(uint8_t board, uint8_t reg)
 {
+    nb_field_t f = field_from_reg(board, reg);
+    if ((int)f < NB_F_COUNT) {
+        note_field_result(f, false);
+    }
     if (G.user_pend && G.user_board == board && G.user_reg == reg) {
         G.user_pend = false;
         push_ev(EV_READ_TIMEOUT, (board << 8) | reg, 0, NULL, 0);
@@ -347,6 +471,14 @@ static void sess_on_pair_done(const uint8_t key[32])
 static void sess_on_pair_fail(const char *reason)
 {
     G.pairing = false;
+    G.pair_reconn = false;
+    G.pair_int_disc = false;
+
+    /* 配对失败但链路可能还活着（如等待 P 键超时）:
+       主动断开让 worker 重新握手, 否则会话停在 IDLE 而链路挂着, 永不重连 */
+    if (G.ble_inited && nb_ble_connected()) {
+        nb_ble_stop();
+    }
     push_ev(EV_PAIR_FAIL, 0, 0, reason, strlen(reason) + 1);
 }
 
@@ -378,17 +510,37 @@ static void nbdash_worker(void *arg)
     (void)arg;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(20));
-        if (!G.ble_inited || !G.started) {
+        if (!G.ble_inited) {
             continue;
         }
         uint32_t now = nb_now_ms();
+
+        /* 仅扫描延迟启动: 协议栈异步 sync 未完成 / 旧链路未释放时自动补启 */
+        if (G.scan_pend && (int32_t)(now - G.scan_at) >= 0) {
+            int rc = nb_ble_scan_start(G.scan_timeout);
+            if (rc == 1 || rc == 2) {
+                G.scan_pend = false;
+                G.scanning = true;
+                LLOGI("延后的仅扫描已启动");
+            } else {
+                G.scan_at = now + 500;
+            }
+        }
+
+        if (!G.started) {
+            continue;
+        }
 
         if (!nb_ble_connected()) {
             if (G.pairing) {
                 /* 配对期间: 禁用常规自动重连, 只执行受控恢复（定点原车） */
                 if (G.pair_reconn && (int32_t)(now - G.pair_reconn_at) >= 0) {
-                    G.pair_reconn = false;
-                    nb_ble_start();
+                    /* 链路可能尚未完全释放（terminate 异步）, 失败则稍后再试 */
+                    if (nb_ble_start() == 1) {
+                        G.pair_reconn = false;
+                    } else {
+                        G.pair_reconn_at = now + 500;
+                    }
                 }
             } else if (!G.scanning) {
                 /* 常规自动重连（带退避避免扫描/连接死循环） */
@@ -406,18 +558,38 @@ static void nbdash_worker(void *arg)
 
         nb_session_tick(now);
 
-        /* 遥测轮询: 就绪后按间隔轮转读取未过期字段 */
+        /* 遥测轮询: 就绪后按间隔轮转读取未过期、未冷却的字段 */
         if (nb_session_state() == NB_SESS_READY && !nb_session_busy() &&
             (uint32_t)(now - G.last_poll_ms) >= CONFIG_NB_POLL_INTERVAL_MS) {
             G.last_poll_ms = now;
             for (size_t i = 0; i < NB_POLL_FIELDS; i++) {
                 G.poll_idx = (G.poll_idx + 1) % NB_POLL_FIELDS;
                 nb_field_t f = k_poll_fields[G.poll_idx];
-                if (nb_telemetry_fresh(&G.tele, f, now)) {
+                bool fresh = false;
+
+                if (xSemaphoreTake(G.lock, pdMS_TO_TICKS(10)) == pdTRUE) {
+                    fresh = nb_telemetry_fresh(&G.tele, f, now);
+                    xSemaphoreGive(G.lock);
+                }
+                if (fresh) {
                     continue;   /* 数据还新鲜, 跳过 */
                 }
+                if ((int32_t)(now - G.cool_until[f]) < 0) {
+                    continue;   /* 失败冷却中, 跳过 */
+                }
+
                 const nb_reg_t *r = nb_field_reg(f);
-                if (r && nb_session_read(r->board, r->reg, r->len, now) == 0) {
+                if (!r) {
+                    continue;
+                }
+                uint8_t b = r->board, rg = r->reg, ln = r->len;
+                if (f == NB_F_VOLTAGE && !G.volt_locked) {
+                    const nb_reg_t *v = &k_volt_cand[G.volt_cand % NB_VOLT_CAND_COUNT];
+                    b = v->board;
+                    rg = v->reg;
+                    ln = v->len;
+                }
+                if (nb_session_read(b, rg, ln, now) == 0) {
                     break;      /* 已发出一个请求, 等回包 */
                 }
             }
@@ -578,19 +750,42 @@ static int nbdash_ev_handler(lua_State *L, void *ptr)
 
 /* ---------------- Lua API ---------------- */
 
-/*
-启动扫描/连接（兼容入口, 推荐 scan + connect 组合）
-@api nbdash.start(name, mac)
-@string 目标广播名, 可选; 传 nil 则自动发现"像 Ninebot"的设备并直接连接
-@string 车机 MAC 地址(6字节), 可选; 需与广播名一起提供才支持免扫描直连
-@return boolean 是否成功启动(false 时 worker 会自动重试)
-@return integer 启动码: 1 已启动, 0 已在扫描/连接中, -1 协议栈未就绪(稍后重试)
-@usage
-nbdash.start()                          -- 自动发现并连接(旧流程)
-nbdash.start("N2GZ1234ABCD5678", mac)   -- 定点连接
-*/
+/**
+ * 定点连接时同步凭证广播名。
+ * 广播名是 0x5B 的 KDF 材料: 旧实现只设置 BLE 目标(ble target),
+ * 首次配对(本地无凭证)时 cred.ble_name 为空 → 链路建立后立即
+ * "缺少广播名，无法派生密钥", pair() 也会直接返回 false。
+ */
+static void sync_cred_name(const char *name)
+{
+    nb_credentials_t cred;
+
+    if (!name || name[0] == '\0') {
+        return;
+    }
+    cred = *nb_session_credentials();
+    if (strncmp(cred.ble_name, name, sizeof(cred.ble_name)) == 0) {
+        return;     /* 名字一致: 保留已有 key/sn */
+    }
+    memset(cred.ble_name, 0, sizeof(cred.ble_name));
+    strncpy(cred.ble_name, name, sizeof(cred.ble_name) - 1);
+    nb_session_set_credentials(&cred);
+    LLOGI("凭证广播名已同步为 '%s'", cred.ble_name);
+
+    /* 换车: 旧车的遥测快照与电压候选不再有意义 */
+    G.volt_cand = 0;
+    G.volt_locked = false;
+    memset(G.cool_until, 0, sizeof(G.cool_until));
+    memset(G.fail_count, 0, sizeof(G.fail_count));
+    if (G.lock && xSemaphoreTake(G.lock, pdMS_TO_TICKS(20)) == pdTRUE) {
+        nb_telemetry_reset(&G.tele);
+        xSemaphoreGive(G.lock);
+    }
+}
+
 static int nbdash_ensure_init(lua_State *L)
 {
+    (void)L;
     if (G.ble_inited) {
         return 0;
     }
@@ -606,12 +801,24 @@ static int nbdash_ensure_init(lua_State *L)
     return 0;
 }
 
+/*
+启动扫描/连接（兼容入口, 推荐 scan + connect 组合）
+@api nbdash.start(name, mac)
+@string 目标广播名, 可选; 传 nil 则自动发现"像 Ninebot"的设备并直接连接
+@string 车机 MAC 地址(6字节), 可选; 需与广播名一起提供才支持免扫描直连
+@return boolean 是否已受理(true 即由 worker 接管重试)
+@return integer 启动码: 1 已启动, 0 已在扫描/连接中, -1 协议栈未就绪(worker 自动重试)
+@usage
+nbdash.start()                          -- 自动发现并连接(旧流程)
+nbdash.start("N2GZ1234ABCD5678", mac)   -- 定点连接
+*/
 static int l_nbdash_start(lua_State *L)
 {
     const char *name = NULL;
     const uint8_t *mac = NULL;
     bool have_mac = false;
     size_t mlen = 0;
+    int rc;
 
     if (nbdash_ensure_init(L) != 0) {
         lua_pushboolean(L, 0);
@@ -631,13 +838,17 @@ static int l_nbdash_start(lua_State *L)
     }
 
     G.scanning = false;
+    G.scan_pend = false;
+    G.user_pend = false;
+    sync_cred_name(name);
     nb_ble_set_target(name, mac, have_mac);
     G.started = true;
     G.fail_streak = 0;      /* 重新启动时复位熔断计数 */
     G.reconn_ms = 0;
     G.last_start_ms = nb_now_ms();
-    int rc = nb_ble_start();
-    lua_pushboolean(L, rc >= 0 ? 1 : 0);
+    rc = nb_ble_start();
+    /* -1 仅表示协议栈尚未 sync 完成, worker 会自动重试 → 视为已受理 */
+    lua_pushboolean(L, 1);
     lua_pushinteger(L, rc);
     return 2;
 }
@@ -646,8 +857,8 @@ static int l_nbdash_start(lua_State *L)
 仅扫描: 发现候选车机后经 scan 事件上报(名字/RSSI/MAC), 不自动连接
 @api nbdash.scan(timeout)
 @int 扫描时长 ms, 默认 10000; 0 表示一直扫描到 nbdash.stop_scan()
-@return boolean 是否成功启动
-@return integer 启动码: 1 已启动, 0 已在扫描中, -1 协议栈未就绪(稍后重试)
+@return boolean 是否已受理(协议栈未就绪/链路未释放时由 worker 自动补启)
+@return integer 启动码: 1 已启动或已受理, 0 已在扫描中
 @usage
 nbdash.scan(10000)
 nbdash.on("scan", function(name, rssi, mac) ... end)
@@ -667,13 +878,32 @@ static int l_nbdash_scan(lua_State *L)
     G.started = false;
     G.pairing = false;
     G.pair_reconn = false;
-    G.scanning = true;
-    int rc = nb_ble_scan_start((uint32_t)timeout);
-    if (rc != 1) {
-        G.scanning = false;
+    G.pair_int_disc = false;
+
+    /* 扫描与连接互斥: 停止任何连接/连接流程扫描, 释放控制器
+       （terminate 是异步的; 若仍失败, worker 会按 scan_pend 自动重试） */
+    if (G.ble_inited) {
+        nb_ble_stop();
     }
-    lua_pushboolean(L, rc == 1 ? 1 : 0);
-    lua_pushinteger(L, rc);
+
+    G.scan_pend = false;
+    int rc = nb_ble_scan_start((uint32_t)timeout);
+    if (rc == 1 || rc == 2) {
+        G.scanning = true;
+        lua_pushboolean(L, 1);
+        lua_pushinteger(L, (rc == 1) ? 1 : 0);
+        return 2;
+    }
+
+    /* 协议栈尚未 sync 完成 / 旧链路尚未释放 → 挂起, 由 worker 自动补启。
+       首次开机时 NimBLE sync 是异步的, 直接报错会让用户以为扫描不可用。 */
+    G.scanning = true;
+    G.scan_pend = true;
+    G.scan_at = nb_now_ms() + 300;
+    G.scan_timeout = (uint32_t)timeout;
+    LLOGI("扫描延后启动(rc=%d), worker 将自动重试", rc);
+    lua_pushboolean(L, 1);
+    lua_pushinteger(L, 1);
     return 2;
 }
 
@@ -686,6 +916,7 @@ static int l_nbdash_stop_scan(lua_State *L)
 {
     (void)L;
     G.scanning = false;
+    G.scan_pend = false;
     if (G.ble_inited) {
         nb_ble_scan_stop();
     }
@@ -697,7 +928,7 @@ static int l_nbdash_stop_scan(lua_State *L)
 @api nbdash.connect(name, mac)
 @string 车机广播名, 必填（扫描结果中的名字, 同时是配对密钥派生材料）
 @string 车机 MAC 地址(6字节), 可选; 提供后优先免扫描直连
-@return boolean 是否成功发起
+@return boolean 是否已受理(true 即由 worker 接管重试)
 @return integer 启动码, 同 nbdash.start
 @usage
 nbdash.connect(name, mac)
@@ -705,6 +936,8 @@ nbdash.connect(name, mac)
 static int l_nbdash_connect(lua_State *L)
 {
     size_t nlen = 0, mlen = 0;
+    int rc;
+
     if (nbdash_ensure_init(L) != 0) {
         lua_pushboolean(L, 0);
         return 1;
@@ -727,16 +960,20 @@ static int l_nbdash_connect(lua_State *L)
 
     /* 停止扫描, 固定目标（只连选中的车, 不再匹配其它设备） */
     G.scanning = false;
+    G.scan_pend = false;
+    G.user_pend = false;
     if (G.ble_inited) {
         nb_ble_scan_stop();
     }
+    sync_cred_name(name);       /* 首次配对的关键: 同步 0x5B 的 KDF 材料 */
     nb_ble_set_target(name, mac, have_mac);
     G.started = true;
     G.fail_streak = 0;
     G.reconn_ms = 0;
     G.last_start_ms = nb_now_ms();
-    int rc = nb_ble_start();
-    lua_pushboolean(L, rc >= 0 ? 1 : 0);
+    rc = nb_ble_start();
+    /* -1 仅表示协议栈尚未 sync 完成, worker 会自动重试 → 视为已受理 */
+    lua_pushboolean(L, 1);
     lua_pushinteger(L, rc);
     return 2;
 }
@@ -751,9 +988,11 @@ static int l_nbdash_stop(lua_State *L)
     (void)L;
     G.started = false;
     G.scanning = false;
+    G.scan_pend = false;
     G.pairing = false;
     G.pair_reconn = false;
     G.pair_int_disc = false;
+    G.user_pend = false;
     G.fail_streak = 0;
     G.reconn_ms = 0;
     if (G.ble_inited) {
@@ -863,8 +1102,8 @@ static int l_nbdash_cred(lua_State *L)
     if (lua_isstring(L, 3)) {
         size_t len = 0;
         const char *sn = lua_tolstring(L, 3, &len);
-        if (len > 32) {
-            len = 32;
+        if (len > sizeof(cred.sn)) {
+            len = sizeof(cred.sn);
         }
         memcpy(cred.sn, sn, len);
         cred.sn_len = (uint8_t)len;
@@ -935,8 +1174,19 @@ static int l_nbdash_pair(lua_State *L)
 static int l_nbdash_pair_abort(lua_State *L)
 {
     (void)L;
+    bool was_pairing = G.pairing;
+
     G.pairing = false;
+    G.pair_reconn = false;
+    G.pair_int_disc = false;
     nb_session_abort_pairing();
+
+    /* 中止后会话已不在 READY（仍连着但空闲）, 断开让 worker 重新握手;
+       若本来就已 READY 则保持链路不影响读数 */
+    if (was_pairing && G.ble_inited && nb_ble_connected() &&
+        nb_session_state() != NB_SESS_READY) {
+        nb_ble_stop();
+    }
     return 0;
 }
 

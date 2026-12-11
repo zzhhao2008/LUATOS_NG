@@ -95,13 +95,14 @@ int nb_frame_parse(nb_cipher_t *c, const uint8_t *pkt, size_t n, nb_resp_t *out)
 
 /**
  * 解析 0x5B 响应（明文帧）。
+ * @param ble_board 期望的源板地址（通常 0x04）；校验 src == ble_board 且 dst == 0x3E
  * @param ap16    输出 authParam（16 字节）
- * @param sn      输出车辆 SN（缓冲至少 32 字节）
+ * @param sn      输出车辆 SN（缓冲至少 64 字节）
  * @param sn_len  输出 SN 实际长度
  * @param idx     输出配对索引：0 = 未配对，非 0 = 已配对
  * @return 0 成功；负值失败
  */
-int nb_precomm_parse(const uint8_t *pkt, size_t n, const char *ble_name,
+int nb_precomm_parse(const uint8_t *pkt, size_t n, const char *ble_name, uint8_t ble_board,
                      uint8_t ap16[16], uint8_t *sn, uint8_t *sn_len, uint8_t *idx);
 
 #ifdef __cplusplus

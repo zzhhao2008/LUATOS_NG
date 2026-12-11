@@ -496,10 +496,14 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         ESP_LOGW(TAG, "断开 reason=0x%x", event->disconnect.reason);
         B.connected = false;
         B.conn_handle = BLE_HS_CONN_HANDLE_NONE;
-        B.state = ST_IDLE;
         B.cccd_ok = false;
         B.chr_write = 0;
         B.chr_notify = 0;
+        /* terminate 是异步的: 若此时已因 stop()+scan() 转入仅扫描,
+           不要把扫描状态覆盖成 IDLE（否则 scan_done 会丢失） */
+        if (!(B.scan_only && B.state == ST_SCANNING)) {
+            B.state = ST_IDLE;
+        }
         if (B.cb.on_disconnected) {
             B.cb.on_disconnected(event->disconnect.reason);
         }
@@ -607,7 +611,7 @@ int nb_ble_scan_start(uint32_t duration_ms)
         return -1;
     }
     if (B.state == ST_SCANNING && B.scan_only) {
-        return 0;               /* 已在仅扫描中 */
+        return 2;               /* 已在仅扫描中（视为运行中） */
     }
     if (B.state != ST_IDLE) {
         return 0;               /* 连接流程占用中 */

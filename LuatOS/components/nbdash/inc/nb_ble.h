@@ -38,7 +38,8 @@ void nb_ble_set_target(const char *name, const uint8_t *mac, bool have_mac);
  * 仅扫描：发现候选即回调 on_found（带名字/RSSI/MAC），不自动连接。
  * 每个地址一次扫描会话内只上报一次。
  * @param duration_ms 扫描时长，0 表示一直扫到 nb_ble_scan_stop()
- * @return 1 已启动；0 已在扫描/连接中；-1 协议栈尚未就绪（稍后重试）
+ * @return 1 已启动；2 已在仅扫描中（运行中）；0 连接流程占用（稍后重试）；
+ *         -1 协议栈尚未就绪（稍后重试）
  */
 int nb_ble_scan_start(uint32_t duration_ms);
 
