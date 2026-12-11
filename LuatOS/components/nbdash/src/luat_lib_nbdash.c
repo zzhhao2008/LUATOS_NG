@@ -155,8 +155,10 @@ static struct {
     uint8_t  user_board;
     uint8_t  user_reg;
 
-    /* 轮询游标 */
+    /* 轮询游标与调度（对齐原版 nb_poller：高频 2:1 + 每 8 次插低频） */
     size_t   poll_idx;
+    uint8_t  hf_step;
+    uint8_t  polls_since_low;
     uint32_t last_poll_ms;
     uint32_t last_start_ms;
     uint32_t reconn_ms;          /* 自动重连退避间隔, 连接成功后归零 */
@@ -243,7 +245,15 @@ static void ble_on_scan_done(void)
 
 static void ble_on_connected(uint16_t mtu)
 {
+    const nb_credentials_t *c = nb_session_credentials();
+    uint8_t h[20] = {0};
+
     G.reconn_ms = 0;            /* 连接成功, 重连退避归零 */
+    /* 关键诊断: 每次建链时打印实际使用的凭证, 便于对比"配对时"与"重启后"是否一致 */
+    nb_sha1(c->key, c->key_len, h);
+    LLOGI("链路就绪 MTU=%u cred name='%s' key_len=%u keyhash=%02X%02X sn_len=%u",
+          (unsigned)mtu, c->ble_name, (unsigned)c->key_len, h[0], h[1],
+          (unsigned)c->sn_len);
     nb_session_on_connected(nb_now_ms());
     push_ev(EV_CONNECTED, (int)mtu, 0, NULL, 0);
 }
@@ -466,6 +476,16 @@ static void sess_on_pair_done(const uint8_t key[32])
     cred.key_len = 32;
     nb_session_set_credentials(&cred);
     push_ev(EV_PAIR_DONE, 0, 0, key, 32);
+
+    /* 对齐原版 App: 配对成功后主动断链, 让车机结束配对会话并把新密钥落盘;
+       1.5s 后由 worker 用新密钥重新走 0x5B/0x5D 认证。
+       若直接停在配对会话上继续读, 车机侧密钥可能尚未持久化,
+       下次开机 0x5D 会因 MAC 不匹配被车机静默丢弃(表现为"握手超时")。 */
+    if (G.ble_inited && nb_ble_connected()) {
+        G.reconn_ms = 1500;
+        G.last_start_ms = nb_now_ms();
+        nb_ble_stop();
+    }
 }
 
 static void sess_on_pair_fail(const char *reason)
@@ -502,6 +522,63 @@ static const nb_ble_cb_t k_ble_cb = {
     .on_disconnected = ble_on_disconnected,
     .on_data = ble_on_data,
 };
+
+/* ---------------- 轮询调度 ---------------- */
+
+/** 字段当前是否值得读（不新鲜且不在冷却中） */
+static bool poll_wanted(nb_field_t f, uint32_t now)
+{
+    bool fresh = false;
+
+    if ((int32_t)(now - G.cool_until[f]) < 0) {
+        return false;   /* 冷却中 */
+    }
+    if (xSemaphoreTake(G.lock, pdMS_TO_TICKS(10)) == pdTRUE) {
+        fresh = nb_telemetry_fresh(&G.tele, f, now);
+        xSemaphoreGive(G.lock);
+    }
+    return !fresh;
+}
+
+/**
+ * 选择下一个要读的字段（对齐原版 nb_poller 的优先级策略）:
+ *   1) 车速/功率高频 2:1 交替 —— 保证仪表盘的刷新率;
+ *   2) 每 8 次高频后插 1 次低频;
+ *   3) 高频都新鲜时按低频表轮转。
+ * 纯轮转在车机 RTT 较大时会让车速 1s 以上才更新一次，这里优先保高频。
+ */
+static bool pick_poll_field(nb_field_t *out, uint32_t now)
+{
+    static const nb_field_t k_hf[3] = { NB_F_SPEED, NB_F_SPEED, NB_F_POWER };
+
+    for (int k = 0; k < 3; k++) {
+        G.hf_step = (uint8_t)((G.hf_step + 1) % 3);
+        nb_field_t f = k_hf[G.hf_step];
+        if (poll_wanted(f, now)) {
+            if (G.polls_since_low < 0xFF) {
+                G.polls_since_low++;
+            }
+            *out = f;
+            return true;
+        }
+    }
+
+    for (size_t i = 0; i < NB_POLL_FIELDS; i++) {
+        G.poll_idx = (G.poll_idx + 1) % NB_POLL_FIELDS;
+        nb_field_t f = k_poll_fields[G.poll_idx];
+        if (f == NB_F_SPEED || f == NB_F_POWER) {
+            continue;   /* 高频字段已在上面处理 */
+        }
+        if (poll_wanted(f, now)) {
+            if (G.polls_since_low >= 8) {
+                G.polls_since_low = 0;
+            }
+            *out = f;
+            return true;
+        }
+    }
+    return false;
+}
 
 /* ---------------- worker 任务: 会话 tick + 字段轮询 + 自动重连 ---------------- */
 
@@ -558,39 +635,22 @@ static void nbdash_worker(void *arg)
 
         nb_session_tick(now);
 
-        /* 遥测轮询: 就绪后按间隔轮转读取未过期、未冷却的字段 */
+        /* 遥测轮询: 就绪后按间隔读取一个字段（高频优先） */
         if (nb_session_state() == NB_SESS_READY && !nb_session_busy() &&
             (uint32_t)(now - G.last_poll_ms) >= CONFIG_NB_POLL_INTERVAL_MS) {
             G.last_poll_ms = now;
-            for (size_t i = 0; i < NB_POLL_FIELDS; i++) {
-                G.poll_idx = (G.poll_idx + 1) % NB_POLL_FIELDS;
-                nb_field_t f = k_poll_fields[G.poll_idx];
-                bool fresh = false;
-
-                if (xSemaphoreTake(G.lock, pdMS_TO_TICKS(10)) == pdTRUE) {
-                    fresh = nb_telemetry_fresh(&G.tele, f, now);
-                    xSemaphoreGive(G.lock);
-                }
-                if (fresh) {
-                    continue;   /* 数据还新鲜, 跳过 */
-                }
-                if ((int32_t)(now - G.cool_until[f]) < 0) {
-                    continue;   /* 失败冷却中, 跳过 */
-                }
-
+            nb_field_t f;
+            if (pick_poll_field(&f, now)) {
                 const nb_reg_t *r = nb_field_reg(f);
-                if (!r) {
-                    continue;
-                }
-                uint8_t b = r->board, rg = r->reg, ln = r->len;
-                if (f == NB_F_VOLTAGE && !G.volt_locked) {
-                    const nb_reg_t *v = &k_volt_cand[G.volt_cand % NB_VOLT_CAND_COUNT];
-                    b = v->board;
-                    rg = v->reg;
-                    ln = v->len;
-                }
-                if (nb_session_read(b, rg, ln, now) == 0) {
-                    break;      /* 已发出一个请求, 等回包 */
+                if (r) {
+                    uint8_t b = r->board, rg = r->reg, ln = r->len;
+                    if (f == NB_F_VOLTAGE && !G.volt_locked) {
+                        const nb_reg_t *v = &k_volt_cand[G.volt_cand % NB_VOLT_CAND_COUNT];
+                        b = v->board;
+                        rg = v->reg;
+                        ln = v->len;
+                    }
+                    nb_session_read(b, rg, ln, now);
                 }
             }
         }

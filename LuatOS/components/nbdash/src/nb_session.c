@@ -62,6 +62,7 @@ static struct {
     uint32_t pair_deadline;
     uint32_t last_5c_ms;
     uint8_t  precomm_tries;   /* 0x5B 已发送次数 */
+    uint8_t  auth_tries;      /* 0x5D 已发送次数 */
 } S;
 
 /* ------------------------------------------------------------------ */
@@ -111,7 +112,15 @@ static int send_frame(uint8_t dst, uint8_t cmd, uint8_t idx,
     }
     NB_LOGI(TAG, "tx dst=0x%02X cmd=0x%02X idx=0x%02X len=%d serial=%u",
             dst, cmd, idx, n, (unsigned)S.cipher.tx);
-    LOG_HEX("TX", wire, (size_t)n);
+    if (cmd != 0x01) {
+        /* 握手帧(0x5B/0x5C/0x5D)强制打印完整 hex, 便于对比配对时与重启后的差异;
+           轮询读(0x01)只在 CONFIG_NB_LOG_HEX 下输出, 避免刷屏 */
+        static char hexbuf[3 * NB_MAX_FRAME + 1];
+        nb_hex_dump(hexbuf, sizeof(hexbuf), wire, (size_t)n);
+        NB_LOGI(TAG, "tx-hex %s", hexbuf);
+    } else {
+        LOG_HEX("TX", wire, (size_t)n);
+    }
     return 0;
 }
 
@@ -148,7 +157,7 @@ static void pair_fail(const char *reason)
 static void handle_precomm(const uint8_t *pkt, size_t n, uint32_t now)
 {
     uint8_t ap[16];
-    uint8_t sn[64];
+    uint8_t sn[64] = {0};
     uint8_t sn_len = 0;
     uint8_t idx = 0;
     int rc;
@@ -166,7 +175,8 @@ static void handle_precomm(const uint8_t *pkt, size_t n, uint32_t now)
         memcpy(S.cred.sn, sn, sn_len);
         S.cred.sn_len = sn_len;
     }
-    NB_LOGI(TAG, "0x5B ok idx=%u sn_len=%u", idx, sn_len);
+    NB_LOGI(TAG, "0x5B ok idx=%u sn_len=%u sn=%02X%02X%02X%02X ap=%02X%02X%02X%02X",
+            idx, sn_len, sn[0], sn[1], sn[2], sn[3], ap[0], ap[1], ap[2], ap[3]);
 
     if (S.pairing) {
         uint8_t name16[16];
@@ -196,22 +206,19 @@ static void handle_precomm(const uint8_t *pkt, size_t n, uint32_t now)
         return;
     }
 
-    if (idx == 0) {
-        if (S.cred.key_len == 0) {
-            /* 首次配对场景: 车辆"未配对"是正常状态, 保持链路等 Lua 调 pair()。
-               若在这里 session_fail, 上层会断链重连, 把 connected→pair() 的
-               时间窗口破坏掉, 表现为"刚连上就断开、永远进不了配对"。 */
-            S.state = NB_SESS_IDLE;
-            if (S.io.on_state) {
-                S.io.on_state(NB_SESS_IDLE, "车辆未配对，等待发起配对");
-            }
-            return;
+    /* 本地没有密钥: 无论车机 idx 是多少, 这都是"等待配对"的场景。
+       此时不能 fail —— fail 会让上层断链, 把 connected→pair() 的时间窗口
+       破坏掉, 表现为"刚连上就报本地无密钥, 永远进不了配对"。 */
+    if (S.cred.key_len == 0) {
+        S.state = NB_SESS_IDLE;
+        if (S.io.on_state) {
+            S.io.on_state(NB_SESS_IDLE, "本地无密钥，等待发起配对");
         }
-        session_fail("车辆未配对（0x5B idx=0），请先执行配对");
         return;
     }
-    if (S.cred.key_len == 0) {
-        session_fail("本地无密钥");
+
+    if (idx == 0) {
+        session_fail("车辆未配对（0x5B idx=0），请先执行配对");
         return;
     }
     if (S.cred.sn_len == 0) {
@@ -224,6 +231,7 @@ static void handle_precomm(const uint8_t *pkt, size_t n, uint32_t now)
 
     S.pend = false;
     set_state(NB_SESS_AUTH, "0x5B 完成，发送 0x5D");
+    S.auth_tries = 1;
     if (send_frame(S.cred.ble_board, 0x5D, 0x00, S.cred.sn, S.cred.sn_len) != 0) {
         session_fail("发送 0x5D 失败");
         return;
@@ -412,6 +420,12 @@ void nb_session_on_data(const uint8_t *data, size_t len)
 
         now = clock_now();
 
+        if (r.cmd == 0x5B || r.cmd == 0x5C || r.cmd == 0x5D) {
+            static char hexbuf[3 * NB_MAX_FRAME + 1];
+            nb_hex_dump(hexbuf, sizeof(hexbuf), pkt, (size_t)n);
+            NB_LOGI(TAG, "rx-hex %s", hexbuf);
+        }
+
         switch (S.state) {
         case NB_SESS_PRECOMM:
             handle_precomm(pkt, (size_t)n, now);
@@ -462,7 +476,19 @@ void nb_session_tick(uint32_t now_ms)
 
     case NB_SESS_AUTH:
         if ((int32_t)(now_ms - S.auth_deadline) >= 0) {
-            session_fail("握手超时");
+            /* 0x5D 偶发丢包/车机稍慢: 同链重发一次（serial 递增, 车机视为新请求） */
+            if (S.auth_tries < 2) {
+                S.auth_tries++;
+                NB_LOGW(TAG, "0x5D 无响应, 同链重发 (%u/2)", (unsigned)S.auth_tries);
+                if (send_frame(S.cred.ble_board, 0x5D, 0x00,
+                               S.cred.sn, S.cred.sn_len) != 0) {
+                    session_fail("发送 0x5D 失败");
+                    break;
+                }
+                S.auth_deadline = now_ms + NB_AUTH_TIMEOUT_MS;
+            } else {
+                session_fail("握手超时");
+            }
         }
         break;
 
