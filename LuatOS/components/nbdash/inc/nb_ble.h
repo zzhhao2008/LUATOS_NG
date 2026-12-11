@@ -28,7 +28,9 @@ void nb_ble_init(const nb_ble_cb_t *cb);
  * 设置目标车机。
  * @param name      广播名（用于扫描匹配，同时是 KDF 材料）；传 NULL/空串表示自动发现
  * @param mac       6 字节地址，可为 NULL
- * @param have_mac  true 则跳过扫描直接连接
+ * @param have_mac  true 则尝试免扫描直连（仅当本开机周期扫描到过该地址、
+ *                  已记住其地址类型时生效；否则退回定点扫描匹配，名字或 MAC
+ *                  命中即连接，直连失败也会自动退回扫描）
  */
 void nb_ble_set_target(const char *name, const uint8_t *mac, bool have_mac);
 

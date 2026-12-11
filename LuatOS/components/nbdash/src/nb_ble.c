@@ -63,9 +63,15 @@ static struct {
     bool     auto_discover;   /* target_name 为空 → 按广播名特征自动挑选 */
     bool     scan_only;       /* 仅扫描模式: 发现即回调, 不连接 */
 
-    /* 仅扫描会话内的地址去重 */
-    uint8_t  seen[20][6];
+    /* 扫描时记住的地址（含类型, 供去重与直连时使用正确的地址类型） */
+    struct {
+        uint8_t type;
+        uint8_t val[6];
+    } seen[20];
     int      seen_n;
+
+    /* 扫描/连接过程取消后, 迟到的 DISC_COMPLETE 需要忽略一次 */
+    bool     cancel_pend;
 
     uint8_t  own_addr_type;
     volatile uint16_t conn_handle;
@@ -88,6 +94,7 @@ static struct {
 /* ------------------------------------------------------------------ */
 
 static void start_scan(void);
+static int  addr_type_of(const uint8_t mac[6]);
 static void try_connect(const ble_addr_t *addr);
 static int  gap_event_cb(struct ble_gap_event *event, void *arg);
 static int  chr_disc_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
@@ -186,18 +193,33 @@ static void start_scan(void)
     }
 }
 
+/** 查询扫描时记住的地址类型；未扫到过返回 -1 */
+static int addr_type_of(const uint8_t mac[6])
+{
+    for (int i = 0; i < B.seen_n; i++) {
+        if (memcmp(B.seen[i].val, mac, 6) == 0) {
+            return B.seen[i].type;
+        }
+    }
+    return -1;
+}
+
 static void try_connect(const ble_addr_t *addr)
 {
     int rc;
+    bool was_scanning = (B.state == ST_SCANNING);
 
     B.state = ST_CONNECTING;
     memcpy(B.peer_mac, addr->val, 6);
     B.peer_valid = true;
+    /* 取消扫描是异步的, 迟到的 DISC_COMPLETE 需要忽略一次 */
+    B.cancel_pend = was_scanning;
     ble_gap_disc_cancel();
     rc = ble_gap_connect(B.own_addr_type, addr, NB_CONNECT_TIMEOUT_MS, NULL,
                          gap_event_cb, NULL);
     if (rc != 0) {
         ESP_LOGE(TAG, "发起连接失败 rc=%d", rc);
+        B.cancel_pend = false;
         B.state = ST_IDLE;
     }
 }
@@ -359,12 +381,13 @@ static void handle_disc(const struct ble_gap_event *event)
         }
         /* 地址去重（一次扫描会话内同一设备只上报一次） */
         for (int i = 0; i < B.seen_n; i++) {
-            if (memcmp(B.seen[i], event->disc.addr.val, 6) == 0) {
+            if (memcmp(B.seen[i].val, event->disc.addr.val, 6) == 0) {
                 return;
             }
         }
         if (B.seen_n < (int)(sizeof(B.seen) / sizeof(B.seen[0]))) {
-            memcpy(B.seen[B.seen_n], event->disc.addr.val, 6);
+            B.seen[B.seen_n].type = (uint8_t)event->disc.addr.type;
+            memcpy(B.seen[B.seen_n].val, event->disc.addr.val, 6);
             B.seen_n++;
         }
         if (B.cb.on_found) {
@@ -375,11 +398,17 @@ static void handle_disc(const struct ble_gap_event *event)
     }
 
     if (!B.auto_discover) {
-        /* 定点模式：广播名必须完全一致 */
-        if (strcmp(name, B.target_name) != 0) {
+        /* 定点模式：广播名或 MAC 匹配即可（部分车机广播包不总带名字）。
+           MAC 匹配独立于 have_mac（直连失败会清 have_mac 走扫描自愈, 但 MAC 仍参与匹配） */
+        static const uint8_t zero[6] = {0};
+        bool name_ok = (nlen > 0 && strcmp(name, B.target_name) == 0);
+        bool mac_ok  = memcmp(B.target_mac, zero, 6) != 0 &&
+                       memcmp(event->disc.addr.val, B.target_mac, 6) == 0;
+        if (!name_ok && !mac_ok) {
             return;
         }
-        ESP_LOGI(TAG, "发现目标 '%s' rssi=%d", name, event->disc.rssi);
+        ESP_LOGI(TAG, "发现目标 '%s' rssi=%d (%s)", name,
+                 event->disc.rssi, mac_ok ? "MAC匹配" : "名字匹配");
     } else {
         /* 自动模式：优先看广播里是否带 NUS，其次看名字特征 */
         bool by_nus  = adv_advertises_nus(&fields);
@@ -414,6 +443,11 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_DISC_COMPLETE:
+        if (B.cancel_pend) {
+            /* 这是此前主动取消扫描产生的迟到事件, 忽略 */
+            B.cancel_pend = false;
+            return 0;
+        }
         if (B.scan_only && B.state == ST_SCANNING) {
             /* 仅扫描会话自然结束 */
             B.scan_only = false;
@@ -436,8 +470,10 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_CONNECT:
         if (event->connect.status != 0) {
             ESP_LOGW(TAG, "连接失败 status=%d", event->connect.status);
+            /* 直连失败（地址类型不对/车机暂不可连）→ 之后改走扫描匹配自愈 */
+            B.have_mac = false;
             B.state = ST_IDLE;
-            return 0;         /* 由上层重连逻辑或 DISC_COMPLETE 续扫 */
+            return 0;
         }
         B.conn_handle = event->connect.conn_handle;
         B.state = ST_DISCOVERING;
@@ -606,7 +642,10 @@ int nb_ble_scan_start(uint32_t duration_ms)
 void nb_ble_scan_stop(void)
 {
     if (B.scan_only) {
-        ble_gap_disc_cancel();
+        if (B.state == ST_SCANNING) {
+            B.cancel_pend = true;
+            ble_gap_disc_cancel();
+        }
         B.scan_only = false;
         B.state = ST_IDLE;
         ESP_LOGI(TAG, "仅扫描手动停止");
@@ -622,16 +661,22 @@ int nb_ble_start(void)
         return 0;
     }
     if (B.have_mac && !B.auto_discover) {
-        ble_addr_t addr;
-        memset(&addr, 0, sizeof(addr));
-        addr.type = BLE_ADDR_PUBLIC;
-        memcpy(addr.val, B.target_mac, 6);
-        ESP_LOGI(TAG, "使用已保存地址直连");
-        try_connect(&addr);
-        if (B.state == ST_CONNECTING) {
-            return 1;
+        int type = addr_type_of(B.target_mac);
+        if (type >= 0) {
+            /* 本开机周期扫到过该设备: 用广播包里的真实地址类型直连 */
+            ble_addr_t addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.type = (uint8_t)type;
+            memcpy(addr.val, B.target_mac, 6);
+            ESP_LOGI(TAG, "使用已保存地址直连 (类型=%u)", (unsigned)addr.type);
+            try_connect(&addr);
+            if (B.state == ST_CONNECTING) {
+                return 1;
+            }
+            /* 直连发起失败退回扫描 */
         }
-        /* 直连失败退回扫描 */
+        /* 地址类型未知（如重启后未扫描过）→ 定点扫描匹配后用原始地址连接,
+           避免猜错地址类型导致永远连不上 */
     }
     start_scan();
     return (B.state == ST_SCANNING) ? 1 : 0;
@@ -639,6 +684,9 @@ int nb_ble_start(void)
 
 void nb_ble_stop(void)
 {
+    if (B.state == ST_SCANNING) {
+        B.cancel_pend = true;
+    }
     ble_gap_disc_cancel();
     B.scan_only = false;
     if (B.conn_handle != BLE_HS_CONN_HANDLE_NONE) {
