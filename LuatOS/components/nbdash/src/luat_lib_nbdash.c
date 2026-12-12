@@ -101,22 +101,33 @@ typedef struct {
     char    name[33];
 } scan_result_t;
 
-/* 轮询字段表（按 CONFIG 开关裁剪）
-   注意: TRIP_MAX/TRIP_AVG 只做有效性校验、不产出可用数据, 不放进轮询表,
-   否则每轮白占 2 个请求（原版同样不轮询这两项）。 */
-static const nb_field_t k_poll_fields[] = {
-    NB_F_SPEED, NB_F_POWER, NB_F_BATTERY, NB_F_VOLTAGE,
-    NB_F_DIS_STATUS, NB_F_RANGE_REMAIN, NB_F_RANGE_EST,
-    NB_F_TRIP_DIST, NB_F_TRIP_TIME,
-#if CONFIG_NB_ENABLE_TIRE
-    NB_F_TIRE,
-#endif
-#if CONFIG_NB_ENABLE_GEAR
-    NB_F_GEAR,
-#endif
-    NB_F_MAIN_POWER,
+/* 轮询分层（按仪表实际需求裁剪, 避免无数据字段拖慢车速）:
+   最快    : 车速、功率（间隔 0, 两者交替）
+   1Hz     : 电压、档位
+   10s     : 电量、剩余续航、单次旅程时间、单次距离、锁车状态
+   不轮询  : 极速、均速、胎压胎温、主电源(VCU)、氮气（需要时用 raw_read 读）
+   失败冷却中的字段自动跳过, 不支持的寄存器不会再反复白占 450ms 超时。 */
+typedef struct {
+    nb_field_t f;
+    uint32_t   interval_ms;
+} nb_poll_spec_t;
+
+/* 高频组: 两者交替读, 间隔 0（受车机 RTT 限制, 能多快就多快） */
+static const nb_field_t k_hf_plan[] = { NB_F_SPEED, NB_F_POWER };
+#define NB_HF_COUNT (sizeof(k_hf_plan) / sizeof(k_hf_plan[0]))
+
+/* 中/低频组: 按 interval 降序排列, 到期优先（大间隔在前, 避免被 1Hz 挤掉） */
+static const nb_poll_spec_t k_slow_plan[] = {
+    { NB_F_BATTERY,      10000 },
+    { NB_F_RANGE_REMAIN, 10000 },
+    { NB_F_TRIP_TIME,    10000 },
+    { NB_F_TRIP_DIST,    10000 },
+    { NB_F_DIS_STATUS,   10000 },
+    { NB_F_RANGE_EST,    30000 },   /* 仅当 0x25 无数据时的兜底预估 */
+    { NB_F_VOLTAGE,       1000 },
+    { NB_F_GEAR,          1000 },
 };
-#define NB_POLL_FIELDS (sizeof(k_poll_fields) / sizeof(k_poll_fields[0]))
+#define NB_SLOW_COUNT (sizeof(k_slow_plan) / sizeof(k_slow_plan[0]))
 
 /* 电压备用探测候选（对齐原版 nb_poller: 0x33 无数据时逐个试探） */
 static const nb_reg_t k_volt_cand[] = {
@@ -155,8 +166,7 @@ static struct {
     uint8_t  user_board;
     uint8_t  user_reg;
 
-    /* 轮询游标与调度（对齐原版 nb_poller：高频 2:1 + 每 8 次插低频） */
-    size_t   poll_idx;
+    /* 轮询调度状态（分层：车速/功率交替 + 每 3 次插 1 次低频） */
     uint8_t  hf_step;
     uint8_t  polls_since_low;
     uint32_t last_poll_ms;
@@ -165,6 +175,7 @@ static struct {
 
     /* 字段读取失败冷却（避免不支持的寄存器每轮白占 450ms 超时） */
     uint32_t cool_until[NB_F_COUNT];
+    uint32_t last_read_ms[NB_F_COUNT];   /* 各字段上次发起读取的时刻（分层调度用） */
     uint8_t  fail_count[NB_F_COUNT];
 
     /* 电压寄存器候选探测 */
@@ -274,6 +285,8 @@ static void ble_on_disconnected(int reason)
     }
     memset(G.cool_until, 0, sizeof(G.cool_until));
     memset(G.fail_count, 0, sizeof(G.fail_count));
+    memset(G.last_read_ms, 0, sizeof(G.last_read_ms));
+    G.polls_since_low = 0;
 
     push_ev(EV_DISCONNECTED, reason, 0, NULL, 0);
 
@@ -398,6 +411,7 @@ static void note_field_result(nb_field_t f, bool ok)
     /* 电压未锁定时直接切下一个候选, 不进入冷却（对齐原版策略） */
     if (f == NB_F_VOLTAGE && !G.volt_locked) {
         G.volt_cand = (uint8_t)((G.volt_cand + 1) % NB_VOLT_CAND_COUNT);
+        G.last_read_ms[f] = 0;   /* 立即尝试下一个候选, 不等 1Hz 周期 */
         LLOGW("电压候选无有效回包, 切换到候选 %u", (unsigned)G.volt_cand);
         return;
     }
@@ -525,36 +539,39 @@ static const nb_ble_cb_t k_ble_cb = {
 
 /* ---------------- 轮询调度 ---------------- */
 
-/** 字段当前是否值得读（不新鲜且不在冷却中） */
-static bool poll_wanted(nb_field_t f, uint32_t now)
+/** 字段到期: 未被冷却, 且距上次读取已超过分层间隔 */
+static bool field_due(nb_field_t f, uint32_t interval_ms, uint32_t now)
 {
-    bool fresh = false;
-
     if ((int32_t)(now - G.cool_until[f]) < 0) {
-        return false;   /* 冷却中 */
+        return false;   /* 失败冷却中 */
     }
-    if (xSemaphoreTake(G.lock, pdMS_TO_TICKS(10)) == pdTRUE) {
-        fresh = nb_telemetry_fresh(&G.tele, f, now);
-        xSemaphoreGive(G.lock);
-    }
-    return !fresh;
+    return (uint32_t)(now - G.last_read_ms[f]) >= interval_ms;
 }
 
 /**
- * 选择下一个要读的字段（对齐原版 nb_poller 的优先级策略）:
- *   1) 车速/功率高频 2:1 交替 —— 保证仪表盘的刷新率;
- *   2) 每 8 次高频后插 1 次低频;
- *   3) 高频都新鲜时按低频表轮转。
- * 纯轮转在车机 RTT 较大时会让车速 1s 以上才更新一次，这里优先保高频。
+ * 选择下一个要读的字段:
+ *   1) 每 3 次高频插 1 次低频（低频到期才插, 不到期继续读高频）;
+ *   2) 低频按 10s → 1Hz 顺序找到期字段;
+ *   3) 否则车速/功率交替;
+ *   4) 高频都在冷却时退而读任意到期低频。
+ * 车速/功率只受车机 RTT 限制, 低频字段既不被饿死也不拖慢高频。
  */
 static bool pick_poll_field(nb_field_t *out, uint32_t now)
 {
-    static const nb_field_t k_hf[3] = { NB_F_SPEED, NB_F_SPEED, NB_F_POWER };
+    if (G.polls_since_low >= 3) {
+        for (size_t i = 0; i < NB_SLOW_COUNT; i++) {
+            if (field_due(k_slow_plan[i].f, k_slow_plan[i].interval_ms, now)) {
+                G.polls_since_low = 0;
+                *out = k_slow_plan[i].f;
+                return true;
+            }
+        }
+    }
 
-    for (int k = 0; k < 3; k++) {
-        G.hf_step = (uint8_t)((G.hf_step + 1) % 3);
-        nb_field_t f = k_hf[G.hf_step];
-        if (poll_wanted(f, now)) {
+    for (size_t i = 0; i < NB_HF_COUNT; i++) {
+        nb_field_t f = k_hf_plan[G.hf_step];
+        G.hf_step = (uint8_t)((G.hf_step + 1) % NB_HF_COUNT);
+        if (field_due(f, 0, now)) {
             if (G.polls_since_low < 0xFF) {
                 G.polls_since_low++;
             }
@@ -563,17 +580,9 @@ static bool pick_poll_field(nb_field_t *out, uint32_t now)
         }
     }
 
-    for (size_t i = 0; i < NB_POLL_FIELDS; i++) {
-        G.poll_idx = (G.poll_idx + 1) % NB_POLL_FIELDS;
-        nb_field_t f = k_poll_fields[G.poll_idx];
-        if (f == NB_F_SPEED || f == NB_F_POWER) {
-            continue;   /* 高频字段已在上面处理 */
-        }
-        if (poll_wanted(f, now)) {
-            if (G.polls_since_low >= 8) {
-                G.polls_since_low = 0;
-            }
-            *out = f;
+    for (size_t i = 0; i < NB_SLOW_COUNT; i++) {
+        if (field_due(k_slow_plan[i].f, k_slow_plan[i].interval_ms, now)) {
+            *out = k_slow_plan[i].f;
             return true;
         }
     }
@@ -650,7 +659,9 @@ static void nbdash_worker(void *arg)
                         rg = v->reg;
                         ln = v->len;
                     }
-                    nb_session_read(b, rg, ln, now);
+                    if (nb_session_read(b, rg, ln, now) == 0) {
+                        G.last_read_ms[f] = now;
+                    }
                 }
             }
         }
