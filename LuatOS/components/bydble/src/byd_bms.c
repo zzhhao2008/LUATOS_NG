@@ -40,6 +40,20 @@ static const uint8_t k_chunk_sizes[] = { 60, 32, 20, 12, 4 };
 #define CHUNK_TIMEOUT_MS      3000
 #define DEGRADE_AFTER_FAILS   2       /* 连续作废几轮后降级分块 */
 #define POLL_INTERVAL_DEFAULT 3000
+#define POLL_INTERVAL_MIN     100     /* 5Hz 需要 200ms; 留点余量给更快刷新 */
+#define POLL_INTERVAL_MAX     60000
+
+/*
+ * 快/慢双速轮询（为了 5Hz 的实时电压/电流/SoC）:
+ *   · 快轮询: 只读 0x1000 起 60 字节(0..59), 覆盖 flags/时间戳/电压/电流/
+ *     温度/压差/SoC/SoH/容量 —— 一次请求一次响应, 200ms 一轮很容易达成;
+ *   · 慢轮询: 每 FULL_ROUND_EVERY 轮插一次 124 字节全量, 补齐电芯电压/
+ *     均衡位图/温度探针/循环次数(这几个字段刷太快没意义)。
+ * 快轮询只覆盖部分字段, 解析时保留上一轮全量的电芯/探针数据不覆盖。
+ */
+#define FAST_ROUND_LEN        60
+#define FULL_ROUND_EVERY      10
+#define FAST_CHUNK_TIMEOUT_MS 400     /* 快轮超时下限; 实际取 interval+200, 上限 3s */
 
 /* 电芯电压合理性窗口（mV） */
 #define CELL_MV_MIN 100
@@ -72,8 +86,11 @@ static struct {
     poll_state_t st;
     uint8_t  chunk_size_idx;    /* 当前分块尺寸档位 */
     uint16_t round_off;         /* 本轮已收字节数 */
+    uint16_t round_len;         /* 本轮目标长度: 60(快) / 124(全量) */
+    uint8_t  fast_rounds;       /* 距上次全量轮已过的快轮数 */
+    uint32_t round_start_ms;    /* 本轮起始时刻(用于等周期调度) */
     bool     retried;           /* 当前分块已重试过一次 */
-    bool     round_active;      /* 一轮 124B 读取进行中 */
+    bool     round_active;      /* 一轮读取进行中 */
     uint8_t  consec_fails;      /* 连续作废轮数（触发降级） */
     uint32_t sent_at;           /* 当前分块发出时刻 */
     uint32_t next_round_at;     /* 下一轮起始时刻 */
@@ -192,7 +209,7 @@ static uint16_t cur_chunk_addr(void)
 /** 本轮待取分块长度 */
 static uint8_t cur_chunk_len(void)
 {
-    uint16_t remain = (uint16_t)(BYD_REG_BUF_LEN - S.round_off);
+    uint16_t remain = (uint16_t)(S.round_len - S.round_off);
     uint8_t sz = cur_chunk_size();
     return (remain < sz) ? (uint8_t)remain : sz;
 }
@@ -201,13 +218,19 @@ static uint8_t cur_chunk_len(void)
 /* 寄存器解析（映射以 byd.joytech.fun 实测代码为准）                    */
 /* ------------------------------------------------------------------ */
 
-static void parse_registers(const uint8_t *buf, byd_bms_data_t *d)
+static void parse_registers(const uint8_t *buf, size_t len, byd_bms_data_t *d)
 {
-    memset(d, 0, sizeof(*d));
+    bool full = (len >= BYD_REG_BUF_LEN);
+
+    if (full) {
+        memset(d, 0, sizeof(*d));   /* 全量轮从零重建 */
+    }
+    /* 快轮询(len=60)不 memset: 电芯/探针/均衡沿用上次全量轮的结果 */
     d->tick_ms = now_ms();
 
     /* 原始状态字节 0..15: 控制/保护/故障/告警/状态区 */
     memcpy(d->flags, buf, 16);
+    d->mos_on = 0;
     if (buf[12] & 0x01) {
         d->mos_on |= 0x01;          /* 放电 MOS 开 */
     }
@@ -227,7 +250,9 @@ static void parse_registers(const uint8_t *buf, byd_bms_data_t *d)
     d->soh_x10    = le16(buf + 50);
     d->cap_remain_e3 = le32(buf + 52);
     d->cap_full_e3   = le32(buf + 56);
-    d->cycles     = le16(buf + 60);
+    if (len >= 62) {
+        d->cycles = le16(buf + 60);
+    }
 
     /* SoC 为 0 时用容量比兜底（对齐 Web 端） */
     if (d->soc_x10 == 0 && d->cap_full_e3 > 0) {
@@ -237,30 +262,35 @@ static void parse_registers(const uint8_t *buf, byd_bms_data_t *d)
         }
     }
 
-    /* 充放电状态: 平均电流 ±0.05A 死区（对齐 Web 端） */
+    /* 充放电状态: 平均电流 ±0.05A 死区（对齐 Web 端）; 每轮重算 */
+    d->charge_state = 0;
     if (d->avg_current_ca > CURRENT_DEADBAND_CA) {
         d->charge_state = 1;        /* 充电 */
     } else if (d->avg_current_ca < -CURRENT_DEADBAND_CA) {
         d->charge_state = 2;        /* 放电 */
     }
 
-    d->balance_mask = le32(buf + 64);
+    if (full) {
+        d->balance_mask = le32(buf + 64);
 
-    /* 电芯串数: off 63 单字节, 截断保护 */
-    int count = buf[63];
-    if (count > BYD_CELL_MAX) {
-        count = BYD_CELL_MAX;
-    }
-    for (int i = 0; i < count; i++) {
-        uint16_t v = le16(buf + 68 + 2 * i);
-        if (v < CELL_MV_MIN || v > CELL_MV_MAX) {
-            break;                  /* 越界值截断, 防脏数据撑爆 UI */
+        /* 电芯串数: off 63 单字节, 截断保护 */
+        int count = buf[63];
+        if (count > BYD_CELL_MAX) {
+            count = BYD_CELL_MAX;
         }
-        d->cell_mv[i] = v;
-        d->cell_count++;
+        d->cell_count = 0;
+        for (int i = 0; i < count; i++) {
+            uint16_t v = le16(buf + 68 + 2 * i);
+            if (v < CELL_MV_MIN || v > CELL_MV_MAX) {
+                break;              /* 越界值截断, 防脏数据撑爆 UI */
+            }
+            d->cell_mv[i] = v;
+            d->cell_count++;
+        }
     }
 
-    /* 压差: 优先用 BMS 自算值（off 40, mV）, 为 0 时用电芯 max-min */
+    /* 压差: 优先用 BMS 自算值（off 40, mV）, 为 0 时用电芯 max-min
+       （快轮询没有新电芯数据, 沿用上次全量轮的 cell_mv 做兜底） */
     d->delta_mv = le16(buf + 40);
     if (d->delta_mv == 0 && d->cell_count >= 2) {
         uint16_t vmax = d->cell_mv[0], vmin = d->cell_mv[0];
@@ -271,17 +301,20 @@ static void parse_registers(const uint8_t *buf, byd_bms_data_t *d)
         d->delta_mv = (uint16_t)(vmax - vmin);
     }
 
-    /* 温度探针 116/118/120/122: 过滤离谱值, 第 3/4 路为 0 视作未接（对齐 Web 端） */
-    for (int i = 0; i < 4; i++) {
-        int off = 116 + 2 * i;
-        int16_t v = le16s(buf + off);
-        if (v / 10 <= -PROBE_ABS_MAX || v / 10 >= PROBE_ABS_MAX) {
-            continue;
+    if (full) {
+        /* 温度探针 116/118/120/122: 过滤离谱值, 第 3/4 路为 0 视作未接（对齐 Web 端） */
+        d->probe_count = 0;
+        for (int i = 0; i < 4; i++) {
+            int off = 116 + 2 * i;
+            int16_t v = le16s(buf + off);
+            if (v / 10 <= -PROBE_ABS_MAX || v / 10 >= PROBE_ABS_MAX) {
+                continue;
+            }
+            if (i >= 2 && v == 0) {
+                continue;
+            }
+            d->probe_x10[d->probe_count++] = v;
         }
-        if (i >= 2 && v == 0) {
-            continue;
-        }
-        d->probe_x10[d->probe_count++] = v;
     }
 
     /* 全部温度取 min/max（电芯/环境/MOS + 探针, 对齐 Web 端） */
@@ -567,12 +600,36 @@ void byd_bms_tick(uint32_t now)
             S.round_active = true;
             S.round_off = 0;
             S.st = POLL_IDLE;
+            S.round_start_ms = now;
+            /* 慢轮询穿插: 每 FULL_ROUND_EVERY 轮做一次 124B 全量,
+               其余轮只读前 60B(电压/电流/温度/压差/SoC/容量) */
+            if ((uint8_t)(S.fast_rounds + 1) >= FULL_ROUND_EVERY) {
+                S.round_len = BYD_REG_BUF_LEN;
+                S.fast_rounds = 0;
+            } else {
+                S.round_len = FAST_ROUND_LEN;
+                S.fast_rounds++;
+            }
             send_chunk();
         }
     } else {
-        if (S.st == POLL_WAIT &&
-            (uint32_t)(now - S.sent_at) >= CHUNK_TIMEOUT_MS) {
-            if (!S.retried) {
+        /* 快轮超时按间隔自适应: interval+200ms(下限 400) —— 间隔拉长到 400ms 时
+           仍留 200ms 余量给 BMS 响应, 避免"比间隔还短"导致每轮都判超时 */
+        uint32_t timeout = CHUNK_TIMEOUT_MS;
+        if (S.round_len <= FAST_ROUND_LEN) {
+            timeout = S.interval_ms + 200;
+            if (timeout < FAST_CHUNK_TIMEOUT_MS) {
+                timeout = FAST_CHUNK_TIMEOUT_MS;
+            }
+            if (timeout > CHUNK_TIMEOUT_MS) {
+                timeout = CHUNK_TIMEOUT_MS;
+            }
+        }
+
+        if (S.st == POLL_WAIT && (uint32_t)(now - S.sent_at) >= timeout) {
+            /* 全量轮失败重试一次(要补齐电芯); 快轮失败直接作废,
+               否则一次丢包会连拖两轮 */
+            if (S.round_len > FAST_ROUND_LEN && !S.retried) {
                 ESP_LOGW(TAG, "分块 off=%u 超时, 重试", (unsigned)S.round_off);
                 send_chunk();
                 S.retried = true;
@@ -580,13 +637,15 @@ void byd_bms_tick(uint32_t now)
                 abort_round();
             }
         } else if (S.st == POLL_IDLE) {
-            if (S.round_off >= BYD_REG_BUF_LEN) {
-                /* 收齐 124 字节: 先结束本轮, 再校验总压合理性出快照 */
+            if (S.round_off >= S.round_len) {
+                /* 本轮收齐: 先结束本轮, 再校验总压合理性出快照 */
                 S.round_active = false;
-                S.next_round_at = now + S.interval_ms;
+                /* 以本轮起始时刻对齐, 让 5Hz 是等周期(轮询耗时不吃掉间隔) */
+                uint32_t next = S.round_start_ms + S.interval_ms;
+                S.next_round_at = ((int32_t)(next - now) > 0) ? next : now;
                 uint16_t mv = le16(S.regbuf + 20);
                 if (mv >= PACK_MV_MIN && mv <= PACK_MV_MAX) {
-                    parse_registers(S.regbuf, &S.snap);
+                    parse_registers(S.regbuf, S.round_len, &S.snap);
                     S.snap_valid = true;
                     snap_out = S.snap;
                     snapshot_ready = true;
@@ -619,6 +678,8 @@ void byd_bms_init(const byd_bms_cb_t *cb)
         S.cb = *cb;
     }
     S.interval_ms = POLL_INTERVAL_DEFAULT;
+    S.round_len = BYD_REG_BUF_LEN;
+    S.fast_rounds = FULL_ROUND_EVERY - 1;   /* 首轮走全量, 连上就能看到电芯 */
     S.lock = xSemaphoreCreateMutex();
 }
 
@@ -633,6 +694,8 @@ void byd_bms_reset(void)
     S.st = POLL_IDLE;
     S.round_active = false;
     S.round_off = 0;
+    S.round_len = BYD_REG_BUF_LEN;   /* 重连后先走一轮全量, 补齐电芯 */
+    S.fast_rounds = FULL_ROUND_EVERY - 1;
     S.next_round_at = now_ms() + 1000;
     S.raw_pend = false;
     S.raw_sent = false;
@@ -645,11 +708,11 @@ void byd_bms_reset(void)
 
 void byd_bms_set_interval(uint32_t ms)
 {
-    if (ms < 1000) {
-        ms = 1000;
+    if (ms < POLL_INTERVAL_MIN) {
+        ms = POLL_INTERVAL_MIN;
     }
-    if (ms > 60000) {
-        ms = 60000;
+    if (ms > POLL_INTERVAL_MAX) {
+        ms = POLL_INTERVAL_MAX;
     }
     if (S.lock && xSemaphoreTake(S.lock, pdMS_TO_TICKS(50)) == pdTRUE) {
         S.interval_ms = ms;

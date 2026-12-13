@@ -38,8 +38,9 @@ end)
 
 bydble.on("connected", function(mtu)
     log.info(TAG, "已连接 MTU=" .. mtu)
-    -- 骑行中想更快看数据可以压缩轮询间隔(默认 3000ms, 下限 1000ms)
-    -- bydble.interval(2000)
+    -- 轮询间隔: 默认 3000ms; 400 = 2.5Hz(电压/电流/温度/压差/SoC 跟手),
+    -- 电芯/均衡/探针/循环由全量轮每 10 轮补齐一次
+    -- bydble.interval(400)
 end)
 
 bydble.on("disconnected", function(reason)

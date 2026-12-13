@@ -113,6 +113,10 @@ static struct {
 
     bool     got_data;          /* 已收到过有效快照(EV_READY 只发一次) */
 
+    /* 轮询间隔: 允许在 start/connect 之前就设(0 = 用协议核默认 3000ms),
+       首次 ensure_init 时补下发给协议核 */
+    uint32_t interval_ms;
+
     /* 广播快照(免连接降级显示) */
     byd_adv_snap_t adv;
 
@@ -291,7 +295,7 @@ static void bydble_worker(void *arg)
 {
     (void)arg;
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(10));   /* 10ms 粒度: 2.5Hz~10Hz 轮询的调度抖动可控 */
         if (!G.ble_inited) {
             continue;
         }
@@ -469,6 +473,9 @@ static int bydble_ensure_init(void)
         return -2;
     }
     byd_bms_init(&k_bms_cb);
+    if (G.interval_ms) {
+        byd_bms_set_interval(G.interval_ms);    /* 补下发 start 之前设的间隔 */
+    }
     G.lock = xSemaphoreCreateMutex();
     if (xTaskCreate(bydble_worker, "bydble", 4096, NULL, 3, NULL) != pdPASS) {
         LLOGE("worker 任务创建失败");
@@ -687,17 +694,29 @@ static int l_bydble_target(lua_State *L)
 /*
 设置/获取轮询间隔
 @api bydble.interval(ms)
-@int 轮询间隔 ms, 可选; 建议 2000~5000, 下限 1000
+@int 轮询间隔 ms, 可选; 下限 100, 上限 60000。
+     400 = 2.5Hz 实时刷新(电压/电流/温度/压差/SoC 每轮都读);
+     电芯电压/均衡/探针/循环次数走全量轮, 约每 10 轮补齐一次(400ms 时 ≈4s);
+     电池响应跟不上的话往 500~1000 调, 越快越容易丢包
 @return integer 当前轮询间隔 ms
 @usage
-bydble.interval(2000)   -- 骑行中想更快看数据
+bydble.interval(400)    -- 2.5Hz: 电压/电流/SoC 跟手
 */
 static int l_bydble_interval(lua_State *L)
 {
     if (lua_isnumber(L, 1)) {
-        byd_bms_set_interval((uint32_t)luaL_checkinteger(L, 1));
+        int ms = luaL_checkinteger(L, 1);
+        if (ms < 100) {
+            ms = 100;
+        }
+        if (ms > 60000) {
+            ms = 60000;
+        }
+        G.interval_ms = (uint32_t)ms;
+        /* 未初始化时协议核没有锁, set 会静默忽略; ensure_init 里按 G 补下发 */
+        byd_bms_set_interval(G.interval_ms);
     }
-    lua_pushinteger(L, (int)byd_bms_interval());
+    lua_pushinteger(L, (int)(G.interval_ms ? G.interval_ms : byd_bms_interval()));
     return 1;
 }
 
