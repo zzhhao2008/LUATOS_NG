@@ -51,6 +51,9 @@ static const uint8_t k_chunk_sizes[] = { 60, 32, 20, 12, 4 };
 #define PROBE_ABS_MAX 100
 /* 电流 ±0.05A 以上判定充放电（对齐 Web 端） */
 #define CURRENT_DEADBAND_CA 5
+/* BLE 广播 manufacturer data 头部的 Company ID 长度（NimBLE 的
+   adv_fields.mfg_data 含公司 ID, 序列号在其后） */
+#define ADV_COMPANY_ID_LEN 2
 
 typedef enum {
     POLL_IDLE = 0,      /* 无挂起分块 */
@@ -302,8 +305,8 @@ static void parse_registers(const uint8_t *buf, byd_bms_data_t *d)
         }
     }
 
-    /* 功率 = V × I（带符号） */
-    d->power_w = (int32_t)(((int64_t)d->current_ca * (int64_t)d->voltage_mv) / 1000000);
+    /* 功率 = V × I（带符号）: A = ca/100, V = mv/1000 → W = ca*mv/100000 */
+    d->power_w = (int32_t)(((int64_t)d->current_ca * (int64_t)d->voltage_mv) / 100000);
 }
 
 /* ------------------------------------------------------------------ */
@@ -368,9 +371,9 @@ static bool try_parse_frame(void)
         return false;
     }
 
-    /* hex → 二进制: 头 3 字节(F4 03 len) + payload + 2 字节 CRC */
-    uint8_t body[3 + 60 + 2];
-    int nbytes = (expect - 4) / 2;  /* 去掉 CRC 后的字符数 / 2 = 3 + rlen */
+    /* hex → 二进制: 头 3 字节(F4 03 len) + payload（CRC 不搬进 body） */
+    uint8_t body[3 + 60];
+    int nbytes = (expect - 4) / 2;  /* 去掉 CRC 的 4 个字符 / 2 = 3 + rlen */
     for (int i = 0; i < nbytes; i++) {
         int hi = hex_val(S.line[2 * i]);
         int lo = hex_val(S.line[2 * i + 1]);
@@ -380,9 +383,19 @@ static bool try_parse_frame(void)
         }
         body[i] = (uint8_t)((hi << 4) | lo);
     }
-    /* CRC 校验: 最后 2 字节为小端序 CRC, 覆盖前面全部字节 */
-    uint16_t crc_calc = byd_modbus_crc16(body, (size_t)(nbytes - 2));
-    uint16_t crc_recv = (uint16_t)(body[nbytes - 2] | ((uint16_t)body[nbytes - 1] << 8));
+    /* CRC 校验: 覆盖 body 全部字节(F4 03 len + payload),
+       校验值在帧末 4 个字符(= 2*nbytes 起), 小端序（低字节在前） */
+    int coff = 2 * nbytes;
+    int c0 = hex_val(S.line[coff]);
+    int c1 = hex_val(S.line[coff + 1]);
+    int c2 = hex_val(S.line[coff + 2]);
+    int c3 = hex_val(S.line[coff + 3]);
+    if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) {
+        resync_line();
+        return false;
+    }
+    uint16_t crc_calc = byd_modbus_crc16(body, (size_t)nbytes);
+    uint16_t crc_recv = (uint16_t)(((c0 << 4) | c1) | (((c2 << 4) | c3) << 8));
     if (crc_calc != crc_recv) {
         ESP_LOGW(TAG, "CRC 校验失败 len=%u calc=%04X recv=%04X",
                  (unsigned)rlen, (unsigned)crc_calc, (unsigned)crc_recv);
@@ -692,22 +705,39 @@ bool byd_bms_parse_adv(const uint8_t *mfr, size_t len, byd_adv_snap_t *out)
     if (!mfr || !out || len < 6) {
         return false;
     }
-    /* 前段是 ASCII 序列号, 遇到第一个非可打印字节结束 */
-    size_t i = 0;
-    while (i < len && mfr[i] >= 0x20 && mfr[i] <= 0x7E) {
-        i++;
-    }
-    if (i < 2 || i + 4 > len) {
+    /* 尾部 4 字节固定为 LE16 电压(mV) + LE16 电量(×0.1%), 从尾部定位,
+       不受序列号长度/内容影响（旧的"从头找非打印字节"在电压低字节
+       恰好落在 0x20~0x7E 时会错位） */
+    uint16_t mv  = le16(mfr + len - 4);
+    uint16_t soc = le16(mfr + len - 2);
+    if (mv < PACK_MV_MIN || soc > 1000) {
         return false;
     }
-    uint16_t mv = (uint16_t)(mfr[i] | ((uint16_t)mfr[i + 1] << 8));
-    uint16_t soc = (uint16_t)(mfr[i + 2] | ((uint16_t)mfr[i + 3] << 8));
-    if (mv < PACK_MV_MIN || mv > PACK_MV_MAX || soc > 1000) {
+
+    /* 序列号: 中间段的可打印 ASCII。NimBLE 的 mfg_data 头部含 2 字节
+       Company ID（通常不可打印）; 但直接传裸序列号时不能吃掉前 2 字符,
+       所以从 0 / 2 两个起点各取一次可打印串, 用更长的那个 */
+    size_t sn_off = 0, sn_len = 0;
+    for (size_t base = 0; base <= ADV_COMPANY_ID_LEN && base < len - 4;
+         base += ADV_COMPANY_ID_LEN) {
+        size_t i = base;
+        while (i < len - 4 && mfr[i] >= 0x20 && mfr[i] <= 0x7E) {
+            i++;
+        }
+        if (i - base > sn_len) {
+            sn_len = i - base;
+            sn_off = base;
+        }
+    }
+    if (sn_len < 2) {
         return false;
     }
+
     memset(out, 0, sizeof(*out));
-    size_t snlen = (i < sizeof(out->sn) - 1) ? i : sizeof(out->sn) - 1;
-    memcpy(out->sn, mfr, snlen);
+    if (sn_len > sizeof(out->sn) - 1) {
+        sn_len = sizeof(out->sn) - 1;
+    }
+    memcpy(out->sn, mfr + sn_off, sn_len);
     out->voltage_mv = mv;
     out->soc_x10 = soc;
     out->valid = true;

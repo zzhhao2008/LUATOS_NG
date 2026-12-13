@@ -113,7 +113,9 @@ bool byd_bms_request(uint16_t addr, uint8_t len);
 bool byd_bms_request_busy(void);
 
 /**
- * 解析广播 manufacturer data（比亚迪格式: ASCII 序列号 + LE16 电压 + LE16 电量）。
+ * 解析广播 manufacturer data（比亚迪格式: 序列号 ASCII + LE16 电压 + LE16 电量）。
+ * 兼容 BLE 规范的 2 字节 Company ID 前缀（NimBLE 的 mfg_data 就带它）:
+ * 电压/电量按尾部 4 字节定位, 序列号取中间最长可打印 ASCII 段。
  * @return true 解析成功并填充 out
  */
 bool byd_bms_parse_adv(const uint8_t *mfr, size_t len, byd_adv_snap_t *out);

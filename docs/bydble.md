@@ -36,8 +36,10 @@ LuatOS/components/bydble/
 - 批量读：`0x1000` 起 124 字节，分块首选 60B（响应 130 字符，MTU 247 单包可容），
   连续失败自动降级 `60 → 32 → 20 → 12 → 4`（对齐 joytech 的降级表）；
   单块 3s 超时重试 1 次，再失败整轮作废，下一 tick 重来。
-- 广播 manufacturer data 免连接可解析：ASCII 序列号 + LE16 电压(×0.01V)
+- 广播 manufacturer data 免连接可解析：序列号 ASCII + LE16 电压(×0.01V)
   + LE16 电量(×0.1%)——做"未连接时降级显示"（`adv` 事件 / `info().adv_voltage`）。
+  解析按**尾部 4 字节**定位电压/电量，开头的 2 字节 Company ID（BLE 规范要求，
+  NimBLE 的 `mfg_data` 会带上）自动跳过。
 
 ## 3. 寄存器映射（0x1000 + 偏移，以 joytech 实测代码为准）
 
