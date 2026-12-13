@@ -2,7 +2,7 @@
 #ifndef LUAT_CONF_BSP
 #define LUAT_CONF_BSP
 
-#define LUAT_BSP_VERSION "V1008_12"
+#define LUAT_BSP_VERSION "V1008_13"
 
 
 //------------------------------------------------------
@@ -38,6 +38,7 @@
 #define LUAT_USE_HTTPSRV 1
 #define LUAT_USE_NIMBLE 1
 #define LUAT_USE_NBDASH 1
+#define LUAT_USE_BYDBLE 1
 
 #define LUAT_USE_IOTAUTH 1
 #define LUAT_USE_ULWIP 1

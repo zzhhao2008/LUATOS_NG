@@ -62,6 +62,7 @@ static struct {
     bool     have_mac;
     bool     auto_discover;   /* target_name 为空 → 按广播名特征自动挑选 */
     bool     scan_only;       /* 仅扫描模式: 发现即回调, 不连接 */
+    char     match_prefix[12]; /* 广播名前缀匹配（非空时优先于其它启发式） */
 
     /* 扫描时记住的地址（含类型, 供去重与直连时使用正确的地址类型） */
     struct {
@@ -362,12 +363,21 @@ static void handle_disc(const struct ble_gap_event *event)
         name[0] = '\0';
     }
 
+    /* 原始厂商数据回调: 免连接解析用（如比亚迪广播里的电压/电量）, 上层自行按名过滤 */
+    if (B.cb.on_adv) {
+        B.cb.on_adv(nlen > 0 ? name : "", event->disc.rssi,
+                    event->disc.addr.val, fields.mfg_data, fields.mfg_data_len);
+    }
+
     if (B.scan_only) {
         /* 仅扫描模式: 判定候选 → 去重 → 回调, 不连接 */
         bool match = false;
         if (nlen > 0) {
             if (B.target_name[0] != '\0' && strcmp(name, B.target_name) == 0) {
                 match = true;   /* 已选定目标: 精确匹配也上报 */
+            } else if (B.match_prefix[0] &&
+                       strncmp(name, B.match_prefix, strlen(B.match_prefix)) == 0) {
+                match = true;   /* 前缀命中 */
             } else if (looks_like_ninebot_name(name, nlen)) {
                 match = true;
             } else if (adv_advertises_nus(&fields)) {
@@ -394,6 +404,23 @@ static void handle_disc(const struct ble_gap_event *event)
             B.cb.on_found(nlen > 0 ? name : "", event->disc.rssi,
                           event->disc.addr.val);
         }
+        return;
+    }
+
+    if (B.match_prefix[0]) {
+        /* 前缀模式: 广播名以指定前缀开头的第一个设备直接连接 */
+        size_t plen = strlen(B.match_prefix);
+        if (nlen == 0 || strncmp(name, B.match_prefix, plen) != 0) {
+            return;
+        }
+        ESP_LOGI(TAG, "发现目标 '%s' rssi=%d (前缀 '%s' 命中)", name,
+                 event->disc.rssi, B.match_prefix);
+        memcpy(B.target_name, name, nlen + 1);
+        if (B.cb.on_found) {
+            B.cb.on_found(B.target_name, event->disc.rssi,
+                          event->disc.addr.val);
+        }
+        try_connect(&event->disc.addr);
         return;
     }
 
@@ -540,6 +567,55 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
 }
 
 /* ------------------------------------------------------------------ */
+/* 多协议库共享传输层: 所有权管理                                       */
+/* ------------------------------------------------------------------ */
+
+static bool s_inited;
+static char s_owner[16];
+
+bool nb_ble_attach(const char *owner, const nb_ble_cb_t *cb)
+{
+    if (!owner || !cb) {
+        return false;
+    }
+    if (s_owner[0] && strcmp(s_owner, owner) != 0) {
+        ESP_LOGW(TAG, "BLE 传输层被 '%s' 占用, '%s' attach 失败（请先让对方 stop）",
+                 s_owner, owner);
+        return false;
+    }
+    if (!s_inited) {
+        nb_ble_init(cb);
+        s_inited = true;
+    } else {
+        B.cb = *cb;
+    }
+    strncpy(s_owner, owner, sizeof(s_owner) - 1);
+    return true;
+}
+
+void nb_ble_detach(const char *owner)
+{
+    if (!owner || !s_owner[0] || strcmp(s_owner, owner) != 0) {
+        return;
+    }
+    nb_ble_stop();
+    /* 清空目标/匹配状态, 避免上一个库设置的定点目标或前缀
+       泄漏给下一个接管的库（如 bydble 的 "FD" 前缀） */
+    memset(B.target_name, 0, sizeof(B.target_name));
+    memset(B.target_mac, 0, sizeof(B.target_mac));
+    memset(B.match_prefix, 0, sizeof(B.match_prefix));
+    B.have_mac = false;
+    B.auto_discover = true;
+    s_owner[0] = '\0';
+    ESP_LOGI(TAG, "BLE 传输层所有权已释放");
+}
+
+const char *nb_ble_owner(void)
+{
+    return s_owner;
+}
+
+/* ------------------------------------------------------------------ */
 /* 协议栈生命周期                                                      */
 /* ------------------------------------------------------------------ */
 
@@ -602,6 +678,22 @@ void nb_ble_set_target(const char *name, const uint8_t *mac, bool have_mac)
         memcpy(B.target_mac, mac, 6);
     } else {
         memset(B.target_mac, 0, sizeof(B.target_mac));
+    }
+    memset(B.match_prefix, 0, sizeof(B.match_prefix));
+}
+
+void nb_ble_set_target_prefix(const char *prefix)
+{
+    memset(B.match_prefix, 0, sizeof(B.match_prefix));
+    memset(B.target_name, 0, sizeof(B.target_name));
+    memset(B.target_mac, 0, sizeof(B.target_mac));
+    B.have_mac = false;
+    if (prefix && prefix[0] != '\0') {
+        strncpy(B.match_prefix, prefix, sizeof(B.match_prefix) - 1);
+        B.auto_discover = true;   /* 扫描发现前缀命中即连 */
+        ESP_LOGI(TAG, "目标改为前缀匹配 '%s'", B.match_prefix);
+    } else {
+        B.auto_discover = true;
     }
 }
 

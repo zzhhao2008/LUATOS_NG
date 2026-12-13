@@ -858,11 +858,20 @@ static int nbdash_ensure_init(lua_State *L)
 {
     (void)L;
     if (G.ble_inited) {
+        /* 已初始化过: 确保回调仍归我们所有（可能被 bydble 等库接管过） */
+        if (!nb_ble_attach("nbdash", &k_ble_cb)) {
+            LLOGW("BLE 传输层被其它协议库占用, 请先调用对方的 stop()");
+            return -2;
+        }
         return 0;
+    }
+    /* 先抢所有权再建资源: attach 失败时不泄漏锁/会话状态 */
+    if (!nb_ble_attach("nbdash", &k_ble_cb)) {
+        LLOGW("BLE 传输层被其它协议库占用, 请先调用对方的 stop()");
+        return -2;
     }
     nb_session_init(NULL, &k_sess_io);
     G.lock = xSemaphoreCreateMutex();
-    nb_ble_init(&k_ble_cb);
     if (xTaskCreate(nbdash_worker, "nbdash", 4096, NULL, 3, NULL) != pdPASS) {
         LLOGE("worker 任务创建失败");
         return -1;
@@ -1068,6 +1077,7 @@ static int l_nbdash_stop(lua_State *L)
     G.reconn_ms = 0;
     if (G.ble_inited) {
         nb_ble_stop();
+        nb_ble_detach("nbdash");   /* 释放 BLE 传输层, 允许 bydble 等库接管 */
     }
     return 0;
 }

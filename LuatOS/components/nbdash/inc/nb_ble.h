@@ -19,10 +19,34 @@ typedef struct {
     void (*on_connected)(uint16_t mtu);
     void (*on_disconnected)(int reason);
     void (*on_data)(const uint8_t *data, size_t len);
+    /**
+     * 每条广播的原始 Manufacturer Data（可选, 不注册则不回调）。
+     * mfr 为厂商自定义数据段原样字节, 扫描/连接模式都会回调,
+     * 由上层自行按名字过滤（比亚迪电池可在免连接时解析电压/电量）。
+     */
+    void (*on_adv)(const char *name, int rssi, const uint8_t *mac,
+                   const uint8_t *mfr, size_t mfr_len);
 } nb_ble_cb_t;
 
 /** 初始化 NimBLE（调用一次） */
 void nb_ble_init(const nb_ble_cb_t *cb);
+
+/**
+ * 带所有权的初始化/接管（多个协议库共用同一条 NimBLE 主机时使用）。
+ * NimBLE 主机全局只能初始化一次, nbdash/bydble 等库互斥复用本传输层:
+ *   - 首次 attach: 初始化 NimBLE 并登记所有者
+ *   - 重复 attach: 仅替换回调（同一所有者重入合法）
+ *   - 被其他所有者占用时返回 false（提示先让对方 stop）
+ * @param owner  所有者标签（如 "nbdash" / "bydble"）
+ * @param cb     回调表（attach 期间生效）
+ */
+bool nb_ble_attach(const char *owner, const nb_ble_cb_t *cb);
+
+/** 释放所有权（停止扫描/断开链路）; 仅当当前所有者匹配时生效 */
+void nb_ble_detach(const char *owner);
+
+/** 当前所有者标签, 无人占用返回空串 */
+const char *nb_ble_owner(void);
 
 /**
  * 设置目标车机。
@@ -33,6 +57,14 @@ void nb_ble_init(const nb_ble_cb_t *cb);
  *                  命中即连接，直连失败也会自动退回扫描）
  */
 void nb_ble_set_target(const char *name, const uint8_t *mac, bool have_mac);
+
+/**
+ * 设置广播名前缀匹配目标（如 "FD" 匹配比亚迪骑行堡垒电池）。
+ * 扫描/自动连接时, 广播名以该前缀开头的设备即视为命中。
+ * 会清除 nb_ble_set_target 设置的目标; 反之 set_target 也会清除前缀。
+ * @param prefix 前缀字符串; 传 NULL/空串清除前缀模式
+ */
+void nb_ble_set_target_prefix(const char *prefix);
 
 /**
  * 仅扫描：发现候选即回调 on_found（带名字/RSSI/MAC），不自动连接。

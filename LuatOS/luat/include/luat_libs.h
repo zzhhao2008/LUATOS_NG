@@ -199,4 +199,7 @@ LUAMOD_API int luaopen_napt(lua_State *L);
 // 九号车机蓝牙配对与遥测(ESP32 IDF5 移植)
 LUAMOD_API int luaopen_nbdash(lua_State *L);
 
+// 比亚迪骑行堡垒电池蓝牙读取(ESP32 IDF5 移植)
+LUAMOD_API int luaopen_bydble(lua_State *L);
+
 #endif
