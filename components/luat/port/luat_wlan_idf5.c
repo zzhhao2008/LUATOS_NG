@@ -42,6 +42,8 @@ static uint8_t dhcp_enable = 1;
 // static uint8_t ap_stack_inited = 0;
 static esp_netif_t* wifiAP;
 static esp_netif_t* wifiSTA;
+static esp_netif_ip_info_t wlan_ap_ip_info;
+static uint8_t wlan_ap_post_registered = 0;
 
 // 从nvs恢复mac地址
 #if 1
@@ -339,6 +341,24 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
             LLOGD("wifi sta beacon timeout");
             return;
         }
+        case WIFI_EVENT_AP_STACONNECTED: {
+            wifi_event_ap_staconnected_t *e = (wifi_event_ap_staconnected_t *)event_data;
+            if (e) {
+                LLOGI("ap sta joined aid=%u mac=%02x:%02x:%02x:%02x:%02x:%02x",
+                      (unsigned)e->aid, e->mac[0], e->mac[1], e->mac[2],
+                      e->mac[3], e->mac[4], e->mac[5]);
+            }
+            break;
+        }
+        case WIFI_EVENT_AP_STADISCONNECTED: {
+            wifi_event_ap_stadisconnected_t *e = (wifi_event_ap_stadisconnected_t *)event_data;
+            if (e) {
+                LLOGI("ap sta left reason=%d aid=%u mac=%02x:%02x:%02x:%02x:%02x:%02x",
+                      (int)e->reason, (unsigned)e->aid, e->mac[0], e->mac[1], e->mac[2],
+                      e->mac[3], e->mac[4], e->mac[5]);
+            }
+            break;
+        }
     }
     luat_msgbus_put(&msg, 0);
 }
@@ -367,7 +387,7 @@ static void ip_event_handler(void *arg, esp_event_base_t event_base,
         ap_sta_event = (ip_event_ap_staipassigned_t*)event_data;
         char tmp[32];
         sprintf(tmp, IPSTR, IP2STR(&ap_sta_event->ip));
-        LLOGD("ap sta ip %s", tmp);
+        LLOGI("ap sta ip assigned %s", tmp);
         msg.ptr = (void*)ap_sta_event->ip.addr;
     }
     luat_msgbus_put(&msg, 0);
@@ -604,6 +624,37 @@ static inline uint32_t to_esp_ipv4(uint8_t* data) {
     return data[0] + (data[1] << 8) + (data[2] << 16) + (data[3] << 24);
 }
 
+// AP_START 之后兜底: 确保 netif 已 UP 且 DHCP 服务确实在运行(status=STARTED)
+// 该 handler 注册在 IDF 默认 AP handler 之后, 因此执行时 netif 已由 IDF 启动
+static void wlan_ap_post_start_handler(void *arg, esp_event_base_t event_base,
+                                       int32_t event_id, void *event_data)
+{
+    (void)arg; (void)event_base; (void)event_id; (void)event_data;
+    if (wifiAP == NULL) {
+        return;
+    }
+    esp_netif_dhcp_status_t st = ESP_NETIF_DHCP_INIT;
+    bool up = esp_netif_is_netif_up(wifiAP);
+    esp_netif_dhcps_get_status(wifiAP, &st);
+    LLOGI("ap_post_start: netif_up=%d dhcps_status=%d", up ? 1 : 0, (int)st);
+    if (!up) {
+        // esp_netif_start() 属于 private API, 这里走公开的 action_start 包装
+        esp_netif_action_start(wifiAP, WIFI_EVENT, WIFI_EVENT_AP_START, NULL);
+        up = esp_netif_is_netif_up(wifiAP);
+        LLOGI("ap_post_start: action_start up=%d", up ? 1 : 0);
+    }
+    if (wlan_ap_ip_info.ip.addr == 0) {
+        return;
+    }
+    // 无条件重建 DHCP 服务(AP 刚启动尚无客户端): 确保走 netif_up 分支真正 dhcps_start
+    esp_err_t e1 = esp_netif_dhcps_stop(wifiAP);
+    esp_err_t e2 = esp_netif_set_ip_info(wifiAP, &wlan_ap_ip_info);
+    esp_err_t e3 = esp_netif_dhcps_start(wifiAP);
+    esp_netif_dhcps_get_status(wifiAP, &st);
+    LLOGI("ap_post_start: dhcps stop=%d setip=%d start=%d status=%d up=%d",
+          (int)e1, (int)e2, (int)e3, (int)st, up ? 1 : 0);
+}
+
 int luat_wlan_ap_start(luat_wlan_apinfo_t *apinfo) {
     wifi_mode_t mode = 0;
     int ret = 0;
@@ -656,7 +707,21 @@ int luat_wlan_ap_start(luat_wlan_apinfo_t *apinfo) {
             LLOGD("esp_netif_dhcps_start ret %d", ret);
     }
     else {
+        ip4_addr_t ip4, mask4;
+        IP4_ADDR(&ip4, 192, 168, 4, 1);
+        IP4_ADDR(&mask4, 255, 255, 255, 0);
+        ipInfo.ip.addr = ip4.addr;
+        ipInfo.gw.addr = ip4.addr;
+        ipInfo.netmask.addr = mask4.addr;
         LLOGD("default gw 192.168.4.1 mask 255.255.255.0");
+    }
+    wlan_ap_ip_info = ipInfo;
+
+    if (!wlan_ap_post_registered) {
+        // 在 IDF 默认 AP_START handler 之后执行(先注册的先执行)
+        esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_AP_START,
+                                   &wlan_ap_post_start_handler, NULL);
+        wlan_ap_post_registered = 1;
     }
 
     ret = esp_wifi_get_mode(&mode);
