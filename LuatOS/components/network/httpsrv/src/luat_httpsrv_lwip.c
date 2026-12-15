@@ -269,36 +269,25 @@ static err_t client_recv_cb(void *arg, struct tcp_pcb *tpcb,
         tcp_abort(tpcb);
         return ERR_ABRT;
     }
-    LLOGD("tpcb %p p %p len %d err %d", tpcb, p, p->len, err);
+    LLOGD("tpcb %p p %p len %d tot %d err %d", tpcb, p, p->len, p->tot_len, err);
     client_socket_ctx_t* ctx = (client_socket_ctx_t*)arg;
-    if (ctx->buff == NULL) {
-        ctx->buff = luat_heap_malloc(4096);
-        if (ctx->buff == NULL) {
-            LLOGD("out of memory when malloc client buff");
-            // pbuf_free(p); // 需要吗?
-            tcp_abort(tpcb);
-            return ERR_ABRT;
+    // 增量喂给 http_parser: 只在建链时初始化一次 parser, 每个 TCP 分片直接解析新数据.
+    // 原实现每次 recv 都把累积 buff 重新 http_parser_init+execute, 且固定 4096 缓冲无边界检查,
+    // 导致: 1) body 被重复追加(1440/2880/...) 2) 累积超过 4096 越界写堆 -> 崩溃.
+    struct pbuf* q = p;
+    while (q != NULL && !ctx->recv_done && ctx->parser.http_errno == HPE_OK) {
+        if (q->len > 0) {
+            http_parser_execute(&ctx->parser, &hp_settings,
+                                (const char*)q->payload, q->len);
         }
-        ctx->buff_offset = 0;
+        q = q->next;
     }
-    memcpy(ctx->buff + ctx->buff_offset, p->payload, p->len);
-    ctx->buff_offset += p->len;
-    //LLOGD("request %.*s", p->len, p->payload);
-    tcp_recved(tpcb, p->len);
+    tcp_recved(tpcb, p->tot_len);
     pbuf_free(p);
-
-    ctx->parser.data = ctx;
-    http_parser_init(&ctx->parser, HTTP_REQUEST);
-    size_t ret = http_parser_execute(&ctx->parser, &hp_settings, (const char*)ctx->buff, ctx->buff_offset);
-    if (ret) {
-        // 暂时不管
-    }
 
     if (ctx->recv_done) {
         // 停止接收更多的数据
         tcp_recv(tpcb, NULL);
-        luat_heap_free(ctx->buff);
-        ctx->buff = NULL;
         LLOGD("http request is ready");
         if (ctx->parser.http_errno != HPE_OK || ctx->uri == NULL) {
             LLOGI("bad request, close socket");
@@ -315,6 +304,12 @@ static err_t client_recv_cb(void *arg, struct tcp_pcb *tpcb,
             .ptr = ctx
         };
         luat_msgbus_put(&msg, 0);
+    }
+    else if (ctx->parser.http_errno != HPE_OK) {
+        LLOGE("http parse error %d, close socket", (int)ctx->parser.http_errno);
+        tcp_recv(tpcb, NULL);
+        tcp_close(tpcb);
+        return ERR_OK;
     }
     else {
         LLOGD("wait more data");
@@ -394,6 +389,8 @@ static err_t srv_accept_cb(void *arg, struct tcp_pcb *newpcb, err_t err) {
     tcp_accepted(newpcb);
     memset(ctx, 0, sizeof(client_socket_ctx_t));
     ctx->pcb = newpcb;
+    http_parser_init(&ctx->parser, HTTP_REQUEST);
+    ctx->parser.data = ctx;
     tcp_arg(newpcb, ctx);
     tcp_recv(newpcb, client_recv_cb);
     tcp_sent(newpcb, client_sent_cb);
@@ -550,20 +547,24 @@ static int my_on_message_complete(http_parser* parser) {
 
 static int my_on_url(http_parser* parser, const char *at, size_t length) {
     LLOGD("on_header_url %p %d", at, length);
-    if (length > 1024) {
+    client_socket_ctx_t* client = (client_socket_ctx_t*)parser->data;
+    size_t old_len = client->uri ? strlen(client->uri) : 0;
+    if (old_len + length > 1024) {
         LLOGW("request URL is too long!!!");
         return HPE_INVALID_URL;
     }
-    client_socket_ctx_t* client = (client_socket_ctx_t*)parser->data;
-    client->uri = luat_heap_malloc(length + 1);
-    if (client->uri) {
-        memcpy(client->uri, at, length);
-        client->uri[length] = 0;
-    }
-    else {
+    char* uri = luat_heap_malloc(old_len + length + 1);
+    if (uri == NULL) {
         LLOGE("fail to malloc uri!!!");
         return HPE_INVALID_URL;
     }
+    if (old_len) {
+        memcpy(uri, client->uri, old_len);
+        luat_heap_free(client->uri);
+    }
+    memcpy(uri + old_len, at, length);
+    uri[old_len + length] = 0;
+    client->uri = uri;
     return 0;
 }
 
@@ -588,6 +589,10 @@ static int my_on_body(http_parser* parser, const char *at, size_t length) {
     if (length == 0)
         return 0;
     client_socket_ctx_t* client = (client_socket_ctx_t*)parser->data;
+    if (client->body_size + length > 512 * 1024) {
+        LLOGE("body too large: %u + %u", (unsigned)client->body_size, (unsigned)length);
+        return 1; // 非 0 中止解析, recv 回调按 http_errno 关闭连接
+    }
     if (client->body == NULL) {
         client->body = luat_heap_malloc(length);
         //client->body_size = length;
