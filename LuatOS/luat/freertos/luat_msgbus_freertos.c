@@ -9,17 +9,27 @@
 #include "queue.h"
 #endif
 
+/* 队列深度: 256 -> 512。LVGL 10ms 定时器 + 各模块事件在渲染卡顿时会短时突发，
+   加深队列降低丢消息概率；真正的根因修复见 luat_timer_callback 的 put_wait
+   与 main/idf5_main.c 的 lv_task_handler 消息合并 */
+#define LUAT_MSGBUS_DEPTH 512
 static QueueHandle_t xQueue = {0};
 
 void luat_msgbus_init(void) {
     if (!xQueue) {
-        xQueue = xQueueCreate(256, sizeof(rtos_msg_t));
+        xQueue = xQueueCreate(LUAT_MSGBUS_DEPTH, sizeof(rtos_msg_t));
     }
 }
 uint32_t luat_msgbus_put(rtos_msg_t* msg, size_t timeout) {
     if (xQueue == NULL)
         return 1;
     return xQueueSendFromISR(xQueue, msg, NULL) == pdTRUE ? 0 : 1;
+}
+uint32_t luat_msgbus_put_wait(rtos_msg_t* msg, size_t timeout_ms) {
+    if (xQueue == NULL)
+        return 1;
+    TickType_t ticks = (timeout_ms == 0) ? 0 : pdMS_TO_TICKS(timeout_ms);
+    return xQueueSend(xQueue, msg, ticks) == pdTRUE ? 0 : 1;
 }
 uint32_t luat_msgbus_get(rtos_msg_t* msg, size_t timeout) {
     if (xQueue == NULL)

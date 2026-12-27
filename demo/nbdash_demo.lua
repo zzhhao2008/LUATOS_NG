@@ -54,6 +54,9 @@ end)
 -- 0x5D 认证通过, 进入只读会话, 轮询自动开始
 nbdash.on("ready", function()
     log.info("nbdash", "认证通过, 开始读取车辆信息")
+    -- 轮询间隔: 默认 200ms(5Hz); WiFi 扫描/连接/重连时组件会自动放慢到 >=600ms
+    -- 需要更省射频可再调大, 例如 nbdash.interval(500)
+    -- nbdash.interval(200)
 end)
 
 -- 会话失败(组件自动重试; 连续 5 次会熔断停止重连)

@@ -41,9 +41,13 @@ static void luat_timer_callback(TimerHandle_t xTimer) {
     msg.ptr = timer;
     msg.arg1 = timer_id;
     msg.arg2 = 0;
-    luat_msgbus_put(&msg, 0);
-    // int re = luat_msgbus_put(&msg, 0);
-    //LLOGD("timer msgbus re=%ld", re);
+    /* 定时器消息不能按"可丢"处理: sys.wait 等协程只挂一个一次性定时器，
+       消息一旦被丢弃，该协程会永久挂起(表现为界面卡在当前帧/连接流程停住，
+       而系统仍在跑、看门狗也在喂)。这里运行在 FreeRTOS 定时器守护任务上下文
+       (非 ISR)，队列瞬时满(如 LVGL 渲染卡顿积压)时最多等 50ms 再放弃。 */
+    if (luat_msgbus_put_wait(&msg, 50) != 0) {
+        LLOGW("定时器消息队列持续满, 丢弃 timer_id=%u", (unsigned)timer_id);
+    }
 }
 
 static int nextTimerSlot() {

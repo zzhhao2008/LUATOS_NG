@@ -20,8 +20,10 @@
 #include "luat_log.h"
 
 #ifdef LUAT_USE_LVGL
+#include <stdbool.h>
 #include "lvgl.h"
 #include "luat_lvgl.h"
+#include "luat_msgbus.h"
 #endif
 
 extern int luat_main (void);
@@ -29,11 +31,34 @@ extern void bootloader_random_enable(void);
 extern void luat_heap_init(void);
 
 #ifdef LUAT_USE_LVGL
+/* 合并投递 lv_task_handler:
+   原实现每 10ms 无脑投一条 msgbus 消息(100 条/秒)。当一帧渲染耗时超过 10ms 时，
+   队列里会堆积大量重复的 lv_task_handler 消息，把共用的 msgbus 队列(定时器唤醒、
+   按键、BLE 事件都走它)挤满；队列满后 luat_msgbus_put 静默丢消息，一次性定时器
+   消息一丢，sys.wait 的协程就永久挂起 -> 界面卡在当前帧/连接卡住。
+   这里改为"已有待处理消息就不再重复投"，队列中最多只有 1 条 lv_task_handler；
+   lv_tick_inc 仍每 10ms 累加，不影响动画/刷新计时。 */
+static volatile bool s_lvgl_task_msg_pending = false;
+
+static int luat_lvgl_task_msg_handler(lua_State *L, void *ptr) {
+    (void)L;
+    (void)ptr;
+    s_lvgl_task_msg_pending = false;
+    lv_task_handler();
+    return 0;
+}
+
 static void luat_lvgl_callback(TimerHandle_t xTimer){
     lv_tick_inc(10);
+    if (s_lvgl_task_msg_pending) {
+        return; /* 上一条 lv_task_handler 还没被 Lua 任务消费，合并掉本次 */
+    }
+    s_lvgl_task_msg_pending = true;
     rtos_msg_t msg = {0};
-    msg.handler = lv_task_handler;
-    luat_msgbus_put(&msg, 0);
+    msg.handler = luat_lvgl_task_msg_handler;
+    if (luat_msgbus_put(&msg, 0) != 0) {
+        s_lvgl_task_msg_pending = false; /* 未入队, 下个 10ms 再试 */
+    }
 }
 #endif
 

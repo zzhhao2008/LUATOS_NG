@@ -69,6 +69,8 @@ typedef struct luat_wlan_station_info
 int luat_wlan_init(luat_wlan_config_t *conf);
 int luat_wlan_mode(luat_wlan_config_t *conf);
 int luat_wlan_ready(void);
+/* STA 是否处于扫描/连接/重连中（供 BLE 等共存模块主动让路） */
+int luat_wlan_sta_linking(void);
 int luat_wlan_connect(luat_wlan_conninfo_t* info);
 int luat_wlan_disconnect(void);
 int luat_wlan_scan(void);

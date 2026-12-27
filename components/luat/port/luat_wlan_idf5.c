@@ -14,6 +14,10 @@
 #include "esp_mac.h"
 #include "esp_netif_net_stack.h"
 #include "nvs.h"
+#include "esp_timer.h"
+#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+#include "esp_coexist.h"
+#endif
 
 #define LUAT_LOG_TAG "wlan"
 #include "luat_log.h"
@@ -38,6 +42,16 @@ char luat_sta_hostname[32];
 static uint8_t smartconfig_state = 0; // 0 - idle, 1 - running
 static uint8_t auto_reconnection = 0;
 static uint8_t dhcp_enable = 1;
+
+/* ---- WiFi/BLE 共存: STA 连接状态跟踪与掉线退避重连 ---- */
+#define WIFI_RECON_MIN_MS      500     /* 首次重连退避 */
+#define WIFI_RECON_MAX_MS      5000    /* 退避上限 */
+#define WIFI_EVT_RECONNECT     0x7F01  /* 内部 msgbus 事件: 退避到期后重连 */
+
+static volatile uint8_t  sta_linking = 0;   /* STA 正在连接/重连 */
+static volatile uint8_t  sta_scanning = 0;  /* WiFi 扫描进行中 */
+static uint32_t          recon_delay_ms = 0;
+static esp_timer_handle_t recon_timer = NULL;
 
 // static uint8_t ap_stack_inited = 0;
 static esp_netif_t* wifiAP;
@@ -142,6 +156,36 @@ static void macaddr_restore(int id) {}
 static void macaddr_set(int id, uint8_t* mac) {}
 #endif
 
+static int l_wlan_handler(lua_State *L, void* ptr);
+
+/* 定时器回调: 仅投递事件, 真正的 esp_wifi_connect() 仍在 Lua 主任务上下文执行 */
+static void wifi_recon_timer_cb(void *arg) {
+    (void)arg;
+    rtos_msg_t msg = {0};
+    msg.handler = l_wlan_handler;
+    msg.arg1 = WIFI_EVT_RECONNECT;
+    msg.arg2 = 0;
+    luat_msgbus_put(&msg, 0);
+}
+
+static void wifi_recon_start_timer(uint32_t delay_ms) {
+    if (recon_timer == NULL) {
+        esp_timer_create_args_t args = {
+            .callback = wifi_recon_timer_cb,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "wifi_recon",
+        };
+        if (esp_timer_create(&args, &recon_timer) != ESP_OK) {
+            recon_timer = NULL;
+            LLOGE("wifi_recon timer create failed");
+            return;
+        }
+    }
+    esp_timer_stop(recon_timer);
+    esp_timer_start_once(recon_timer, (uint64_t)delay_ms * 1000);
+}
+
 static int l_wlan_handler(lua_State *L, void* ptr) {
     rtos_msg_t* msg = (rtos_msg_t*)lua_topointer(L, -1);
     int32_t event_id = msg->arg1;
@@ -160,6 +204,12 @@ static int l_wlan_handler(lua_State *L, void* ptr) {
             break;
         case WIFI_EVENT_STA_CONNECTED:
             LLOGD("wifi connected!!!");
+            /* 已关联上 AP: 结束"连接中"状态, 复位重连退避 */
+            sta_linking = 0;
+            recon_delay_ms = 0;
+            if (recon_timer) {
+                esp_timer_stop(recon_timer);
+            }
             lua_pushstring(L, "WLAN_STA_CONNECTED");
             lua_call(L, 1, 0);
             lua_getglobal(L, "sys_pub");
@@ -189,6 +239,23 @@ static int l_wlan_handler(lua_State *L, void* ptr) {
             lua_pushinteger(L, 0);
             lua_call(L, 2, 0);
             if (auto_reconnection && smartconfig_state == 0) {
+                sta_linking = 1;
+                /* 指数退避 500ms→1s→2s→4s→5s 封顶:
+                   立即重连会在 BLE 扫描/轮询期间形成正反馈, 一直连不上 */
+                if (recon_delay_ms < WIFI_RECON_MIN_MS) {
+                    recon_delay_ms = WIFI_RECON_MIN_MS;
+                } else if (recon_delay_ms * 2 > WIFI_RECON_MAX_MS) {
+                    recon_delay_ms = WIFI_RECON_MAX_MS;
+                } else {
+                    recon_delay_ms *= 2;
+                }
+                LLOGD("auto reconnecting in %u ms ...", (unsigned)recon_delay_ms);
+                wifi_recon_start_timer(recon_delay_ms);
+            }
+            break;
+        case WIFI_EVT_RECONNECT:
+            if (auto_reconnection && smartconfig_state == 0) {
+                sta_linking = 1;
                 LLOGD("auto reconnecting ...");
                 esp_wifi_connect();
             }
@@ -199,9 +266,14 @@ static int l_wlan_handler(lua_State *L, void* ptr) {
             break;
         case WIFI_EVENT_STA_STOP:
             LLOGD("wifi station stop");
+            sta_linking = 0;
+            if (recon_timer) {
+                esp_timer_stop(recon_timer);
+            }
             break;
         case WIFI_EVENT_SCAN_DONE:
             LLOGD("wifi scan done");
+            sta_scanning = 0;
             lua_pushstring(L, "WLAN_SCAN_DONE");
             lua_call(L, 1, 0);
             break;
@@ -229,6 +301,12 @@ static int l_wlan_handler(lua_State *L, void* ptr) {
     }
     else if (event_tp == 1) {
         if (event_id == IP_EVENT_STA_GOT_IP) {
+            /* 拿到 IP: 连接流程结束, 复位重连退避 */
+            sta_linking = 0;
+            recon_delay_ms = 0;
+            if (recon_timer) {
+                esp_timer_stop(recon_timer);
+            }
             luat_wlan_get_ip(0, buff);
             LLOGD("sta_ip %s", buff);
             lua_pushstring(L, "IP_READY");
@@ -421,7 +499,9 @@ int luat_wlan_init(luat_wlan_config_t *conf) {
         wifiSTA = esp_netif_create_default_wifi_sta();
 
         wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-        cfg.static_rx_buf_num = 2;
+        /* 原值 2/2 过于保守: 与 BLE 共存时静态 RX 缓冲不足会丢包重传,
+           宏观表现就是"WiFi 很慢"; 静态 RX 提到 6 (TX 走动态缓冲, 保持原值) */
+        cfg.static_rx_buf_num = 6;
         cfg.static_tx_buf_num = 2;
 
         ret = esp_wifi_init(&cfg);
@@ -445,15 +525,28 @@ int luat_wlan_init(luat_wlan_config_t *conf) {
             // LLOGD("禁用dhcp");
         }
     }
-#ifdef LUAT_USE_NIMBLE
-#if CONFIG_BT_ENABLED
-    //esp_wifi_set_ps(WIFI_PS_NONE);
-#endif
-#endif
     ret = esp_wifi_start();
     if (ret)
         LLOGD("esp_wifi_start ret %d", ret);
-    
+
+#ifdef LUAT_USE_NIMBLE
+#if CONFIG_BT_ENABLED
+    /* BLE 同时工作时关闭 WiFi 省电:
+       默认 MIN_MODEM 下 WiFi 只在 DTIM 醒来, 被 BLE 连接事件/扫描挤占后
+       容易丢 beacon → 掉线 → 立即重连 → 更难连上; 关闭省电可显著提高稳定性 */
+    esp_wifi_set_ps(WIFI_PS_NONE);
+#endif
+#endif
+#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+    /* 共存策略偏向 WiFi: BLE 扫描/高频轮询时优先保证 WiFi 扫描/关联/吞吐 */
+    if (wlan_inited == 0) {
+        esp_err_t coex_ret = esp_coex_preference_set(ESP_COEX_PREFER_WIFI);
+        if (coex_ret != ESP_OK) {
+            LLOGD("esp_coex_preference_set ret %d", (int)coex_ret);
+        }
+    }
+#endif
+
     wlan_inited = 1;
 
     // 是否自动开启ntp
@@ -489,6 +582,11 @@ int luat_wlan_ready(void) {
     return wlan_is_ready;
 }
 
+// STA 是否正在扫描/连接/重连中（供 BLE 侧共存让路: 降低轮询/扫描占空）
+int luat_wlan_sta_linking(void) {
+    return (sta_linking || sta_scanning) ? 1 : 0;
+}
+
 int luat_wlan_connect(luat_wlan_conninfo_t* info) {
     int ret = 0;
     wifi_config_t cfg = {0};
@@ -501,16 +599,28 @@ int luat_wlan_connect(luat_wlan_conninfo_t* info) {
         esp_wifi_set_config(WIFI_IF_STA, &cfg);
     }
     auto_reconnection = 1;
-    
+    recon_delay_ms = 0;
+    if (recon_timer) {
+        esp_timer_stop(recon_timer);
+    }
+    sta_linking = 1;
+
     ret = esp_wifi_connect();
-    if (ret)
+    if (ret) {
+        sta_linking = 0;
         LLOGD("esp_wifi_connect ret %d", ret);
+    }
     return ret;
 }
 
 int luat_wlan_disconnect(void) {
     int ret = 0;
     auto_reconnection = 0;
+    sta_linking = 0;
+    recon_delay_ms = 0;
+    if (recon_timer) {
+        esp_timer_stop(recon_timer);
+    }
     ret = esp_wifi_disconnect();
     if (ret)
         LLOGD("esp_wifi_disconnect ret %d", ret);
@@ -519,7 +629,11 @@ int luat_wlan_disconnect(void) {
 
 int luat_wlan_scan(void) {
     static const wifi_scan_config_t conf = {0};
-    return esp_wifi_scan_start(&conf, false);
+    int ret = esp_wifi_scan_start(&conf, false);
+    if (ret == 0) {
+        sta_scanning = 1;
+    }
+    return ret;
 }
 
 int luat_wlan_scan_get_result(luat_wlan_scan_result_t *results, size_t ap_limit) {

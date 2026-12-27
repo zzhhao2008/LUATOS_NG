@@ -114,6 +114,8 @@ LuatOS/components/bydble/
   回调一律在锁外投递（原始读结果先暂存，解锁后再回调）。
 - 配置：`include/luat_conf_bsp.h` 中 `#define LUAT_USE_BYDBLE 1`
   （且依赖 `CONFIG_BT_ENABLED` / `LUAT_USE_NIMBLE`）。
+- 与 nbdash 共用 `nb_ble.c`：建链后会请求 60~100ms 长连接间隔并钳制外设过短的
+  连接参数请求，降低 BLE 空口占空，利于 WiFi 共存（对 BYDBLE 的 3s 轮询无影响）。
 
 ## 6. 验证清单
 

@@ -58,6 +58,9 @@ end)
 #include "nb_session.h"
 #include "nb_telemetry.h"
 #include "nb_config.h"
+#ifdef LUAT_USE_WLAN
+#include "luat_wlan.h"
+#endif
 
 #define LUAT_LOG_TAG "nbdash"
 #include "luat_log.h"
@@ -102,7 +105,7 @@ typedef struct {
 } scan_result_t;
 
 /* 轮询分层（按仪表实际需求裁剪, 避免无数据字段拖慢车速）:
-   最快    : 车速、功率（间隔 0, 两者交替）
+   最快    : 车速、功率（间隔 0, 受全局 poll_ms 节拍门控, 默认 200ms）
    1Hz     : 电压、档位
    10s     : 电量、剩余续航、单次旅程时间、单次距离、锁车状态
    不轮询  : 极速、均速、胎压胎温、主电源(VCU)、氮气（需要时用 raw_read 读）
@@ -112,7 +115,7 @@ typedef struct {
     uint32_t   interval_ms;
 } nb_poll_spec_t;
 
-/* 高频组: 两者交替读, 间隔 0（受车机 RTT 限制, 能多快就多快） */
+/* 高频组: 两者交替读, 组内间隔 0（实际节拍由全局 poll_ms 门控, 随其自动降频） */
 static const nb_field_t k_hf_plan[] = { NB_F_SPEED, NB_F_POWER };
 #define NB_HF_COUNT (sizeof(k_hf_plan) / sizeof(k_hf_plan[0]))
 
@@ -167,10 +170,12 @@ static struct {
     uint8_t  user_reg;
 
     /* 轮询调度状态（分层：车速/功率交替 + 每 3 次插 1 次低频） */
+    uint32_t poll_ms;            /* 运行期轮询间隔(0 = 用 CONFIG_NB_POLL_INTERVAL_MS) */
     uint8_t  hf_step;
     uint8_t  polls_since_low;
     uint32_t last_poll_ms;
     uint32_t last_start_ms;
+    bool     last_start_scan;    /* 上次重连发起的是扫描(限时), 退避从扫描结束后算 */
     uint32_t reconn_ms;          /* 自动重连退避间隔, 连接成功后归零 */
 
     /* 字段读取失败冷却（避免不支持的寄存器每轮白占 450ms 超时） */
@@ -260,6 +265,7 @@ static void ble_on_connected(uint16_t mtu)
     uint8_t h[20] = {0};
 
     G.reconn_ms = 0;            /* 连接成功, 重连退避归零 */
+    G.last_start_scan = false;
     /* 关键诊断: 每次建链时打印实际使用的凭证, 便于对比"配对时"与"重启后"是否一致 */
     nb_sha1(c->key, c->key_len, h);
     LLOGI("链路就绪 MTU=%u cred name='%s' key_len=%u keyhash=%02X%02X sn_len=%u",
@@ -591,6 +597,19 @@ static bool pick_poll_field(nb_field_t *out, uint32_t now)
 
 /* ---------------- worker 任务: 会话 tick + 字段轮询 + 自动重连 ---------------- */
 
+/* 实际轮询间隔: 用户设定值; WiFi STA 正在扫描/连接/重连时主动放慢, 给共存让路 */
+static uint32_t nbdash_poll_interval(void)
+{
+    uint32_t ms = G.poll_ms ? G.poll_ms : (uint32_t)CONFIG_NB_POLL_INTERVAL_MS;
+
+#ifdef LUAT_USE_WLAN
+    if (luat_wlan_sta_linking() && ms < CONFIG_NB_WIFI_BUSY_POLL_MS) {
+        ms = CONFIG_NB_WIFI_BUSY_POLL_MS;
+    }
+#endif
+    return ms;
+}
+
 static void nbdash_worker(void *arg)
 {
     (void)arg;
@@ -621,7 +640,9 @@ static void nbdash_worker(void *arg)
             if (G.pairing) {
                 /* 配对期间: 禁用常规自动重连, 只执行受控恢复（定点原车） */
                 if (G.pair_reconn && (int32_t)(now - G.pair_reconn_at) >= 0) {
-                    /* 链路可能尚未完全释放（terminate 异步）, 失败则稍后再试 */
+                    /* 链路可能尚未完全释放（terminate 异步）, 失败则稍后再试。
+                       配对重连需要持续扫描找到车机, 扫描不限时 */
+                    nb_ble_set_scan_timeout(0);
                     if (nb_ble_start() == 1) {
                         G.pair_reconn = false;
                     } else {
@@ -629,10 +650,17 @@ static void nbdash_worker(void *arg)
                     }
                 }
             } else if (!G.scanning) {
-                /* 常规自动重连（带退避避免扫描/连接死循环） */
-                if ((uint32_t)(now - G.last_start_ms) >= G.reconn_ms) {
+                /* 常规自动重连（带退避避免扫描/连接死循环）;
+                   上次是限时扫描时, 退避从扫描结束后起算（避免扫描一超时就无缝续扫） */
+                uint32_t wait = G.reconn_ms +
+                    (G.last_start_scan ? CONFIG_NB_RECON_SCAN_MS : 0);
+                if ((uint32_t)(now - G.last_start_ms) >= wait) {
                     G.last_start_ms = now;
+                    /* 单次扫描限时: 超时后停扫, 由下一轮退避重试,
+                       避免车机不在范围内时 BLE 持续占空扫描拖垮 WiFi */
+                    nb_ble_set_scan_timeout(CONFIG_NB_RECON_SCAN_MS);
                     nb_ble_start();
+                    G.last_start_scan = nb_ble_is_scanning();
                     /* 退避: 2s → 3s → … → 12s 封顶; 连接成功后由 on_connected 归零 */
                     G.reconn_ms = (G.reconn_ms < 1000) ? 2000
                                 : (G.reconn_ms < 11000) ? (G.reconn_ms + 1000)
@@ -646,7 +674,7 @@ static void nbdash_worker(void *arg)
 
         /* 遥测轮询: 就绪后按间隔读取一个字段（高频优先） */
         if (nb_session_state() == NB_SESS_READY && !nb_session_busy() &&
-            (uint32_t)(now - G.last_poll_ms) >= CONFIG_NB_POLL_INTERVAL_MS) {
+            (uint32_t)(now - G.last_poll_ms) >= nbdash_poll_interval()) {
             G.last_poll_ms = now;
             nb_field_t f;
             if (pick_poll_field(&f, now)) {
@@ -926,7 +954,9 @@ static int l_nbdash_start(lua_State *L)
     G.fail_streak = 0;      /* 重新启动时复位熔断计数 */
     G.reconn_ms = 0;
     G.last_start_ms = nb_now_ms();
+    nb_ble_set_scan_timeout(CONFIG_NB_RECON_SCAN_MS);
     rc = nb_ble_start();
+    G.last_start_scan = nb_ble_is_scanning();
     /* -1 仅表示协议栈尚未 sync 完成, worker 会自动重试 → 视为已受理 */
     lua_pushboolean(L, 1);
     lua_pushinteger(L, rc);
@@ -1051,7 +1081,9 @@ static int l_nbdash_connect(lua_State *L)
     G.fail_streak = 0;
     G.reconn_ms = 0;
     G.last_start_ms = nb_now_ms();
+    nb_ble_set_scan_timeout(CONFIG_NB_RECON_SCAN_MS);
     rc = nb_ble_start();
+    G.last_start_scan = nb_ble_is_scanning();
     /* -1 仅表示协议栈尚未 sync 完成, worker 会自动重试 → 视为已受理 */
     lua_pushboolean(L, 1);
     lua_pushinteger(L, rc);
@@ -1112,6 +1144,33 @@ static int l_nbdash_state(lua_State *L)
 static int l_nbdash_mtu(lua_State *L)
 {
     lua_pushinteger(L, (int)(G.ble_inited ? nb_ble_mtu() : 23));
+    return 1;
+}
+
+/*
+设置/获取轮询间隔
+@api nbdash.interval(ms)
+@int 轮询间隔 ms, 可选; 下限 20, 上限 60000
+     默认 200(5Hz, 车速/功率显示足够); 越小蓝牙越忙, WiFi 共存场景建议 >=200
+     当 WiFi 正在扫描/连接/重连时会自动放慢到至少 CONFIG_NB_WIFI_BUSY_POLL_MS(600ms)
+@return integer 当前设定的轮询间隔 ms
+@usage
+nbdash.interval(200)   -- 5Hz
+local ms = nbdash.interval()
+*/
+static int l_nbdash_interval(lua_State *L)
+{
+    if (lua_isnumber(L, 1)) {
+        int ms = luaL_checkinteger(L, 1);
+        if (ms < 20) {
+            ms = 20;
+        }
+        if (ms > 60000) {
+            ms = 60000;
+        }
+        G.poll_ms = (uint32_t)ms;
+    }
+    lua_pushinteger(L, (int)(G.poll_ms ? G.poll_ms : CONFIG_NB_POLL_INTERVAL_MS));
     return 1;
 }
 
@@ -1496,6 +1555,7 @@ static const rotable_Reg_t reg_nbdash[] =
     { "connect",     ROREG_FUNC(l_nbdash_connect)},
     { "stop",        ROREG_FUNC(l_nbdash_stop)},
     { "connected",   ROREG_FUNC(l_nbdash_connected)},
+    { "interval",    ROREG_FUNC(l_nbdash_interval)},
     { "state",       ROREG_FUNC(l_nbdash_state)},
     { "mtu",         ROREG_FUNC(l_nbdash_mtu)},
     { "peer",        ROREG_FUNC(l_nbdash_peer)},

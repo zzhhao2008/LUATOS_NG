@@ -84,10 +84,20 @@ void nb_ble_scan_stop(void);
  */
 int nb_ble_start(void);
 
+/**
+ * 设置连接流程中普通扫描（start_scan）的单次时长。
+ * 0 = 一直扫到命中/取消（默认, 兼容旧行为）; >0 = 超时自然结束后交给上层重试,
+ * 用于避免连不上设备时 BLE 持续占空扫描影响 WiFi 共存。
+ */
+void nb_ble_set_scan_timeout(uint32_t ms);
+
 /** 主动断开并停止扫描 */
 void nb_ble_stop(void);
 
 bool nb_ble_connected(void);
+
+/** 当前是否处于扫描状态（含仅扫描与连接流程扫描） */
+bool nb_ble_is_scanning(void);
 
 /** 向 NUS 写入特征发送数据（自动按 MTU 分片） */
 int nb_ble_write(const uint8_t *data, size_t len);

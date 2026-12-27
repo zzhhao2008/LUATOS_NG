@@ -23,6 +23,9 @@ typedef struct rtos_msg{
 void luat_msgbus_init(void);
 //void* luat_msgbus_data();
 uint32_t luat_msgbus_put(rtos_msg_t* msg, size_t timeout);
+/* 仅可在任务上下文调用(不可在 ISR 中调用): 队列满时最多等待 timeout_ms 毫秒再放弃,
+   用于一次性定时器唤醒等"丢了就会让任务永久挂起"的消息(ISR 仍用 luat_msgbus_put) */
+uint32_t luat_msgbus_put_wait(rtos_msg_t* msg, size_t timeout_ms);
 uint32_t luat_msgbus_get(rtos_msg_t* msg, size_t timeout);
 uint32_t luat_msgbus_freesize(void);
 uint8_t luat_msgbus_is_empty(void);

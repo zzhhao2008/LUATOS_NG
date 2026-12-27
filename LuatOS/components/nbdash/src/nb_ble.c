@@ -17,6 +17,7 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "host/ble_hs.h"
+#include "host/ble_gap.h"
 #include "host/util/util.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -62,6 +63,7 @@ static struct {
     bool     have_mac;
     bool     auto_discover;   /* target_name 为空 → 按广播名特征自动挑选 */
     bool     scan_only;       /* 仅扫描模式: 发现即回调, 不连接 */
+    uint32_t scan_timeout_ms; /* 普通扫描单次时长: 0 = 一直扫(默认); >0 = 超时停扫等上层重试 */
     char     match_prefix[12]; /* 广播名前缀匹配（非空时优先于其它启发式） */
 
     /* 扫描时记住的地址（含类型, 供去重与直连时使用正确的地址类型） */
@@ -181,7 +183,9 @@ static void start_scan(void)
     params.limited = 0;
 
     B.state = ST_SCANNING;
-    rc = ble_gap_disc(B.own_addr_type, BLE_HS_FOREVER, &params, gap_event_cb, NULL);
+    rc = ble_gap_disc(B.own_addr_type,
+                      B.scan_timeout_ms ? B.scan_timeout_ms : BLE_HS_FOREVER,
+                      &params, gap_event_cb, NULL);
     if (rc != 0) {
         ESP_LOGE(TAG, "启动扫描失败 rc=%d", rc);
         B.state = ST_IDLE;
@@ -290,12 +294,64 @@ static int chr_disc_cb(uint16_t conn_handle, const struct ble_gatt_error *error,
     return 0;
 }
 
+/**
+ * 钳制连接参数: 间隔不低于 NB_CONN_ITVL_MIN (60ms), 避免外设请求过短间隔
+ * 让 BLE 连接事件变密, 与同射频的 WiFi 争抢时隙。
+ */
+static void clamp_conn_params(struct ble_gap_upd_params *p)
+{
+    if (!p) {
+        return;
+    }
+    if (p->itvl_min < NB_CONN_ITVL_MIN) {
+        p->itvl_min = NB_CONN_ITVL_MIN;
+    }
+    if (p->itvl_max < p->itvl_min) {
+        p->itvl_max = p->itvl_min;
+    }
+    /* 约束(10ms 单位): supervision_timeout > (1+latency)*itvl_max/4 */
+    uint32_t max_lat = (p->itvl_max > 0 && p->itvl_max <= 12800u)
+                           ? (12800u / p->itvl_max - 1) : 0;
+    if (p->latency > max_lat) {
+        p->latency = (uint16_t)max_lat;
+    }
+    uint32_t min_to = ((uint32_t)(p->latency + 1) * p->itvl_max) / 4 + 1;
+    if (p->supervision_timeout < min_to) {
+        uint32_t to = (min_to < NB_CONN_SUPERVISION) ? NB_CONN_SUPERVISION : min_to;
+        p->supervision_timeout = (uint16_t)((to > 3200u) ? 3200u : to);
+    }
+}
+
+/** 建链后主动请求较长的连接间隔(60~100ms), 降低空口占空、给 WiFi 共存让路 */
+static void request_conn_params(void)
+{
+    struct ble_gap_upd_params p;
+
+    memset(&p, 0, sizeof(p));
+    p.itvl_min = NB_CONN_ITVL_MIN;
+    p.itvl_max = NB_CONN_ITVL_MAX;
+    p.latency = 0;
+    p.supervision_timeout = NB_CONN_SUPERVISION;
+    p.min_ce_len = 0;
+    p.max_ce_len = 0;
+    int rc = ble_gap_update_params(B.conn_handle, &p);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "请求连接参数失败 rc=%d", rc);
+    } else {
+        ESP_LOGI(TAG, "请求连接参数 %u~%u ms（1.25ms 单位 %u~%u）",
+                 (unsigned)(NB_CONN_ITVL_MIN * 5 / 4),
+                 (unsigned)(NB_CONN_ITVL_MAX * 5 / 4),
+                 (unsigned)NB_CONN_ITVL_MIN, (unsigned)NB_CONN_ITVL_MAX);
+    }
+}
+
 static void link_ready(void)
 {
     B.state = ST_READY;
     B.connected = true;
     ESP_LOGI(TAG, "链路就绪 MTU=%u 有效载荷=%u", (unsigned)B.mtu,
              (unsigned)((B.mtu > 23) ? (B.mtu - 3) : 20));
+    request_conn_params();
     if (B.cb.on_connected) {
         B.cb.on_connected(B.mtu);
     }
@@ -486,11 +542,18 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
             return 0;
         }
         if (B.state == ST_SCANNING) {
-            /* 扫描被意外终止（超时/控制器复位）→ 续扫。
-               先退回 IDLE，否则 start_scan 会因状态仍是 SCANNING 而直接返回 */
-            ESP_LOGW(TAG, "扫描中断 reason=%d，重新开始", event->disc_complete.reason);
+            /* 先退回 IDLE，否则 start_scan 会因状态仍是 SCANNING 而直接返回 */
             B.state = ST_IDLE;
-            start_scan();
+            if (B.scan_timeout_ms > 0) {
+                /* 有限时长扫描结束（正常超时或控制器中断）→ 不再立即续扫,
+                   让上层按重连退避重试, 避免连不上时持续占空扫描饿死 WiFi */
+                ESP_LOGW(TAG, "扫描结束 reason=%d（限时 %ums），等待重试",
+                         event->disc_complete.reason, (unsigned)B.scan_timeout_ms);
+            } else {
+                /* 扫描被意外终止（控制器复位等）→ 续扫 */
+                ESP_LOGW(TAG, "扫描中断 reason=%d，重新开始", event->disc_complete.reason);
+                start_scan();
+            }
         }
         return 0;
 
@@ -561,6 +624,38 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         ESP_LOGI(TAG, "加密状态变化 status=%d", event->enc_change.status);
         return 0;
 
+    case BLE_GAP_EVENT_CONN_UPDATE_REQ: {
+        /* 外设请求更新连接参数: 默认 self_params = peer_params,
+           这里钳制过短的间隔, 避免连接事件变密争抢 WiFi 时隙 */
+        struct ble_gap_upd_params *sp = event->conn_update_req.self_params;
+        if (sp) {
+            uint16_t old_min = sp->itvl_min, old_max = sp->itvl_max;
+            clamp_conn_params(sp);
+            if (old_min != sp->itvl_min || old_max != sp->itvl_max) {
+                ESP_LOGI(TAG, "钳制对端连接参数 %u~%u -> %u~%u (1.25ms)",
+                         (unsigned)old_min, (unsigned)old_max,
+                         (unsigned)sp->itvl_min, (unsigned)sp->itvl_max);
+            }
+        }
+        return 0;
+    }
+
+    case BLE_GAP_EVENT_CONN_UPDATE: {
+        struct ble_gap_conn_desc d;
+        if (event->conn_update.status == 0 &&
+            ble_gap_conn_find(event->conn_update.conn_handle, &d) == 0) {
+            ESP_LOGI(TAG, "连接参数已更新: itvl=%u(%ums) latency=%u timeout=%u(%ums)",
+                     (unsigned)d.conn_itvl, (unsigned)(d.conn_itvl * 5 / 4),
+                     (unsigned)d.conn_latency,
+                     (unsigned)d.supervision_timeout,
+                     (unsigned)((uint32_t)d.supervision_timeout * 10u));
+        } else {
+            ESP_LOGW(TAG, "连接参数更新失败 status=%d",
+                     event->conn_update.status);
+        }
+        return 0;
+    }
+
     default:
         return 0;
     }
@@ -604,6 +699,7 @@ void nb_ble_detach(const char *owner)
     memset(B.target_name, 0, sizeof(B.target_name));
     memset(B.target_mac, 0, sizeof(B.target_mac));
     memset(B.match_prefix, 0, sizeof(B.match_prefix));
+    B.scan_timeout_ms = 0;
     B.have_mac = false;
     B.auto_discover = true;
     s_owner[0] = '\0';
@@ -748,6 +844,11 @@ void nb_ble_scan_stop(void)
     }
 }
 
+void nb_ble_set_scan_timeout(uint32_t ms)
+{
+    B.scan_timeout_ms = ms;
+}
+
 int nb_ble_start(void)
 {
     if (!B.synced) {
@@ -795,6 +896,11 @@ void nb_ble_stop(void)
 bool nb_ble_connected(void)
 {
     return B.connected;
+}
+
+bool nb_ble_is_scanning(void)
+{
+    return B.state == ST_SCANNING;
 }
 
 uint16_t nb_ble_mtu(void)
