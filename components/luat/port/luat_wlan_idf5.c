@@ -13,6 +13,7 @@
 #include "esp_smartconfig.h"
 #include "esp_mac.h"
 #include "esp_netif_net_stack.h"
+#include "esp_heap_caps.h"
 #include "nvs.h"
 #include "esp_timer.h"
 #if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
@@ -422,18 +423,22 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         case WIFI_EVENT_AP_STACONNECTED: {
             wifi_event_ap_staconnected_t *e = (wifi_event_ap_staconnected_t *)event_data;
             if (e) {
-                LLOGI("ap sta joined aid=%u mac=%02x:%02x:%02x:%02x:%02x:%02x",
+                LLOGI("ap sta joined aid=%u mac=%02x:%02x:%02x:%02x:%02x:%02x intheap=%u/%u",
                       (unsigned)e->aid, e->mac[0], e->mac[1], e->mac[2],
-                      e->mac[3], e->mac[4], e->mac[5]);
+                      e->mac[3], e->mac[4], e->mac[5],
+                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
             }
             break;
         }
         case WIFI_EVENT_AP_STADISCONNECTED: {
             wifi_event_ap_stadisconnected_t *e = (wifi_event_ap_stadisconnected_t *)event_data;
             if (e) {
-                LLOGI("ap sta left reason=%d aid=%u mac=%02x:%02x:%02x:%02x:%02x:%02x",
+                LLOGI("ap sta left reason=%d aid=%u mac=%02x:%02x:%02x:%02x:%02x:%02x intheap=%u/%u",
                       (int)e->reason, (unsigned)e->aid, e->mac[0], e->mac[1], e->mac[2],
-                      e->mac[3], e->mac[4], e->mac[5]);
+                      e->mac[3], e->mac[4], e->mac[5],
+                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
             }
             break;
         }
@@ -499,9 +504,11 @@ int luat_wlan_init(luat_wlan_config_t *conf) {
         wifiSTA = esp_netif_create_default_wifi_sta();
 
         wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-        /* 原值 2/2 过于保守: 与 BLE 共存时静态 RX 缓冲不足会丢包重传,
-           宏观表现就是"WiFi 很慢"; 静态 RX 提到 6 (TX 走动态缓冲, 保持原值) */
-        cfg.static_rx_buf_num = 6;
+        /* 注意: 静态 RX 缓冲必须保持 2。本固件内部 RAM 紧张(LVGL/音频等),
+           调大到 6 时 esp_wifi_init 分配静态 RX 缓冲失败(OOM 0x101,
+           "Expected to init 6 rx buffer, actual is 2"), 导致 WiFi 初始化失败。
+           共存稳定性靠关省电/coex 偏向 WiFi/BLE 侧限流解决, 不靠加缓冲。 */
+        cfg.static_rx_buf_num = 2;
         cfg.static_tx_buf_num = 2;
 
         ret = esp_wifi_init(&cfg);

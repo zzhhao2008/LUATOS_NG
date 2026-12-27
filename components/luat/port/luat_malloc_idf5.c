@@ -34,10 +34,14 @@
 
 #endif // LUAT_HEAP_SIZE
 
-static uint8_t vmheap[LUAT_HEAP_SIZE];
+/* 后备 Lua 堆: 不再用静态数组占内部 RAM。
+   本固件有 PSRAM, Lua VM 走 PSRAM(见 luat_heap_init); 原 static vmheap[92KB]
+   仍留在 .bss 里白占内部 RAM, 导致 WiFi SoftAP(beacon/DHCP) 等内部内存分配失败。
+   仅当 PSRAM 不可用时才动态分配后备堆(此时内部 RAM 因不再有静态数组而多出 92KB)。 */
+static uint8_t *vmheap = NULL;
 #if LUAT_USE_MEMORY_OPTIMIZATION_CODE_MMAP
-static uint32_t heap_addr_start = (uint32_t) vmheap;
-static uint32_t heap_addr_end = (uint32_t) vmheap + LUAT_HEAP_SIZE;
+static uint32_t heap_addr_start = 0;
+static uint32_t heap_addr_end = 0;
 #endif
 
 //------------------------------------------------
@@ -143,6 +147,22 @@ void luat_meminfo_sys(size_t *total, size_t *used, size_t *max_used)
     *max_used = *total - heap_caps_get_minimum_free_size(MALLOC_CAP_DEFAULT);
 }
 
+static void luat_vmheap_fallback(void)
+{
+    if (vmheap == NULL) {
+        vmheap = (uint8_t *)malloc(LUAT_HEAP_SIZE);
+    }
+    if (vmheap == NULL) {
+        LLOGE("fallback vmheap malloc %d failed", (int)LUAT_HEAP_SIZE);
+        return;
+    }
+#if LUAT_USE_MEMORY_OPTIMIZATION_CODE_MMAP
+    heap_addr_start = (uint32_t)vmheap;
+    heap_addr_end = (uint32_t)vmheap + LUAT_HEAP_SIZE;
+#endif
+    bpool(vmheap, LUAT_HEAP_SIZE);
+}
+
 void luat_heap_init(void)
 {
 #ifdef LUAT_USE_PSRAM
@@ -164,15 +184,15 @@ void luat_heap_init(void)
         }
         else {
             LLOGE("PSRAM malloc FAILED, fallback to Non-PSRAM mode");
-            bpool(vmheap, LUAT_HEAP_SIZE);
+            luat_vmheap_fallback();
         }
     }
     else
     {
-        bpool(vmheap, LUAT_HEAP_SIZE);
+        luat_vmheap_fallback();
     }
 #else
-    bpool(vmheap, LUAT_HEAP_SIZE);
+    luat_vmheap_fallback();
 #endif
     // LLOGD("vm heap range %08X %08X", heap_addr_start, heap_addr_end);
 }

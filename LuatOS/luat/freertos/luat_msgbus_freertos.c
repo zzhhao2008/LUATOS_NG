@@ -9,10 +9,12 @@
 #include "queue.h"
 #endif
 
-/* 队列深度: 256 -> 512。LVGL 10ms 定时器 + 各模块事件在渲染卡顿时会短时突发，
-   加深队列降低丢消息概率；真正的根因修复见 luat_timer_callback 的 put_wait
-   与 main/idf5_main.c 的 lv_task_handler 消息合并 */
-#define LUAT_MSGBUS_DEPTH 512
+/* 队列深度保持 256: FreeRTOS 队列必须分配在内部 RAM(见 heap_idf.c),
+   本固件 Lua VM/LVGL 已占大量内存, 深度加到 512 会多占约 4KB 内部 RAM,
+   导致 WiFi SoftAP 启动时 ieee80211_beacon_alloc 分配失败(空指针崩溃)。
+   丢消息根因由 luat_timer_callback 的 put_wait 与 main/idf5_main.c 的
+   lv_task_handler 消息合并解决, 无需靠加深队列。 */
+#define LUAT_MSGBUS_DEPTH 256
 static QueueHandle_t xQueue = {0};
 
 void luat_msgbus_init(void) {

@@ -670,7 +670,9 @@ BYDBLE 默认 3s 轮询所以不明显。当前版本已做以下处理：
 3. 建链后请求 60~100ms 长连接间隔，并钳制外设请求的过短间隔；
 4. 自动重连扫描单次限时 5s，超时停扫按退避重试；
 5. 底层 WiFi 移植：BLE 使能时关闭 WiFi 省电（`WIFI_PS_NONE`）、共存偏向 WiFi
-   （`ESP_COEX_PREFER_WIFI`）、静态 RX 缓冲 2→6、STA 掉线重连增加 0.5s→5s 退避。
+   （`ESP_COEX_PREFER_WIFI`）、STA 掉线重连增加 0.5s→5s 退避。
+   （注意：静态 RX 缓冲保持 2，调大会因内部 RAM 不足导致 `esp_wifi_init` OOM 0x101、
+   WiFi 初始化失败。）
 
 若仍出现，先看 `wlan.powerSave()` 是否为 0（PS_NONE）、抓 WiFi 断开 reason，
 并确认脚本没有循环调用 `nbdash.scan()`（每次 `scan()` 都会先断开车机并重新扫描）。
